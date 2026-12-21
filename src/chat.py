@@ -12,7 +12,7 @@ class Chat:
         s.T.encode_special_tokens = True; ids = s.T.encode(x, add_special_tokens=False).ids; s.T.encode_special_tokens = False; return ids
     def msg(s, role, x): return [s.t["message_" + role], s.t["content_text"], *s.text(x), s.t["end_message"]]
     def prompt(s, user):
-        head = (s.msg("system", s.system) if s.system else []) + s.msg("system", f"Thinking effort level: {s.effort or 0}") if s.fresh else []; return head + s.msg("user", user)
+        head = (s.msg("system", s.system) if s.system else []) + s.msg("system", f"Thinking effort level: {s.effort or 0}") if s.fresh else []; return head + s.msg("user", user) + ([] if s.effort else [s.t["message_model"], s.t["content_text"]])   # effort none: open the answer directly, or the model thinks anyway
     def sample(s, lg):
         if s.temp <= 0: return int(lg.argmax())
         top = np.argpartition(lg, -256)[-256:]; top = top[np.argsort(-lg[top])]; p = np.exp((lg[top] - lg[top[0]]) / s.temp); p /= p.sum(); k = int(np.searchsorted(np.cumsum(p), s.top_p)) + 1; return int(s.rng.choice(top[:k], p=p[:k] / p[:k].sum()))
@@ -33,7 +33,7 @@ class Chat:
         else: s.pending = [s.t["end_message"], s.t["content_model_end_sampling"]]      # cut short: close the turn for the next question
         dt = time.time() - t1; s.stats = dict(prompt=len(ids), prefill_s=t1 - t0, new=n, tok_s=n / dt if dt else 0, ctx=s.e.n, done=done)
 def main():
-    p = argparse.ArgumentParser(description=__doc__); p.add_argument("question", nargs="*"); p.add_argument("--effort", choices=EFFORT, default="none", help="how much the model thinks first; even 'none' thinks for a few sentences (default none, since each token takes about 0.2 s)")
+    p = argparse.ArgumentParser(description=__doc__); p.add_argument("question", nargs="*"); p.add_argument("--effort", choices=EFFORT, default="none", help="how much the model thinks before answering (default none: answers directly; thinking costs about 0.2 s per token)")
     p.add_argument("--system", default=""); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--max", type=int, default=1024, help="most new tokens per answer"); p.add_argument("--ctx", type=int, default=4096, help="context length, up to 8192"); p.add_argument("--seed", type=int); a = p.parse_args()
     if not 1025 <= a.ctx <= 8192: p.error("--ctx must be between 1025 and 8192")
     os.nice(5); from runtime import Engine

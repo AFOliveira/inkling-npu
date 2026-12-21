@@ -8,7 +8,19 @@ Every large matrix product runs on the NPU. The CPU does small vector work and p
     ./inkling --help              --effort, --system, --temp, --max, --ctx (up to 8192)
 
 ## Results
-@@RESULTS@@
+Measured on 2026-12-21, plugged in, balanced power profile.
+
+| | |
+|---|---|
+| Generation | 5.7 tok/s in a short context, about 5.1 tok/s with the 4K window |
+| Prompt processing | 58 tok/s on a 249-token prompt |
+| CPU while generating | about 1 core |
+| RAM | 13.2 GiB for the engine at --ctx 4096 |
+| Start-up | 7-8 s |
+| Agreement with the original weights | 95.2% same top token, KL 0.019, NLL 1.167 vs 1.173 (250 mixed tokens) |
+| NPU vs CPU reference on the same INT4 weights | 98-99% same top token, KL 0.002; every sampled position up to token 1,400 agrees |
+
+The quality figures come from one 250-token text and one 1,400-token text. No standard benchmark has been run.
 
 ## How it works
 - **Weights are graph inputs, not constants.** A few small compiled graphs serve all 24 layers and 3,072 experts. The weights exist once in RAM, in NPU-visible memory.
