@@ -1,0 +1,2 @@
+#!/bin/sh
+d=$(dirname "$(readlink -f "$0")"); export HWLOC_HIDE_ERRORS=2; exec "$d/.venv/bin/python" "$d/src/chat.py" "$@"

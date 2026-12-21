@@ -85,7 +85,7 @@ class Engine:
             if bound: blocks.append(src)
         S["blocks"] = blocks; s.keep.append((io, part)); return S
     def reset(s):
-        s.n = 0
+        s.n, s.big = 0, None
         for st in s.st: st["a"][:] = 0; st["m"][:] = 0; st["k"].data[:] = 0; st["v"].data[:] = 0
     def par(s, fn, n):
         if n == 1: return fn(0, 1)
@@ -107,7 +107,7 @@ class Engine:
         LIB.to_half(ptr(acc), ptr(S["io"]["m"]), n * H); s.time["calls"] = s.time.get("calls", 0) + -(-len(tasks) // 8)
     def forward(s, toks, want_logits=True):
         n, T = len(toks), 1 if len(toks) == 1 else CHUNK; S = s.stage[T]; pos, tm, pc = s.n, s.time, time.perf_counter; t0 = pc(); assert pos + n <= s.PF + 1, "context full"
-        big = s.PS if pos + T <= s.PS else s.PF
+        big = s.PS if pos + T <= s.PS and s.big != s.PF else s.PF       # once large, stay large: only that cache is complete
         if big != s.PS and s.big != big:                                        # first time past the small window: move the full-attention caches over
             for v, D in enumerate(S["v"]):
                 if D["f"]:
