@@ -84,14 +84,15 @@ def attn_core(T, P, full, wt=ov.Type.i8):
 def act(z, ax=1):
     ga, up = op.split(z, op.constant(ax), 2).outputs()
     return op.multiply(op.multiply(op.multiply(op.tanh(op.multiply(ga, C(.25))), C(4)), op.sigmoid(ga)), op.multiply(op.tanh(op.multiply(up, C(.04))), C(25)))
-def experts(T, shared=True):
-    """K experts. shared (decode): same T tokens for all, weighted sum, then the MLP convolution and residual -> next hidden state."""
-    g = G(); x = g.inp("x", (T, H)) if shared else None; tot = None
+def experts(T, shared=True, rep=4):
+    """K routed experts. shared (decode): one token through all of them, weighted sum; repeating the row `rep` times makes the compiler
+    split the weights across the NPU tiles better (1.5 -> 1.2 ms). Not shared (prefill): each expert gets its own T rows."""
+    g = G(); x = g.inp("x", (T, H)) if shared else None; x = op.concat([x] * rep, 0) if shared and rep > 1 else x; tot = None
     for e in range(K):
-        xe = x if shared else g.inp(f"x{e}", (T, H)); y = mm(act(mm(xe, g.w(f"U{e}", 2 * I, H, ov.Type.i4), False, True)), g.w(f"D{e}", H, I, ov.Type.i4), False, True)
-        if shared: y = op.multiply(y, g.inp(f"g{e}", (T, 1))); tot = y if tot is None else op.add(tot, y)
+        y = mm(act(mm(x if shared else g.inp(f"x{e}", (T, H)), g.w(f"U{e}", 2 * I, H, ov.Type.i4), False, True)), g.w(f"D{e}", H, I, ov.Type.i4), False, True)
+        if shared: y = op.multiply(y, g.inp(f"g{e}", (1, 1))); tot = y if tot is None else op.add(tot, y)
         else: g.out(f"y{e}", y)
-    if shared: g.out("m", tot)
+    if shared: g.out("m", sl(tot, 0, T, 0) if rep > 1 else tot)
     return g.model(f"experts_T{T}{'' if shared else '_split'}")
 def head():
     g = G(); h = g.inp("h", (1, H)); blk = [g.inp(f"blk{i}", (1, H)) for i in range(4)]
