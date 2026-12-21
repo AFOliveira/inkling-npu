@@ -65,6 +65,22 @@ def attention(T, P, full, loop):
     y = op.multiply(rms(y), g.inp("mlp_norm", (1, H)))
     for n, z in (("k_new", k), ("v_new", v), ("k_raw", kr), ("v_raw", vr), ("a_raw", ar), ("part", part), ("x", y), ("router", mm(y, g.inp("gate", (NE, H)), False, True))): g.out(n, z)
     return g.model(f"attn_T{T}_P{P}_{'full' if full else 'slide'}{'_loop' if loop else ''}")
+def attn_core(T, P, full, wt=ov.Type.i8):
+    """Matrix part of attention: normalised q/k/v inputs in, raw attention output and new keys/values out. Cache layout [8, P, 128]."""
+    g = G(); N = P + T; xq, xk, xv = (g.inp(n, (T, H)) for n in ("xq", "xk", "xv"))
+    q = clip(op.multiply(rs(mm(xq, g.w("Wq", 24 * HD, H, wt), False, True), T, 24, HD), rs(g.inp("qs", (24, HD)), 1, 24, HD)), 512 ** .5)
+    dyn = lambda c, y: rs(mm(y, g.inp(c + "_dyn", (32, H)), False, True), T, 8, 4) if full else None
+    kr, vr = mm(xk, g.w("Wk", 1024, H), False, True), mm(xv, g.w("Wv", 1024, H), False, True)
+    k = clip(rs(conv(g, "k", kr, T, 1024, g.inp("k_conv", (4, 1024)), dyn("k", xk)), T, 8, HD), 512 ** .5); v = rms(rs(conv(g, "v", vr, T, 1024, g.inp("v_conv", (4, 1024)), dyn("v", xv)), T, 8, HD))
+    Q8 = rs(tr(rs(q, T, 8, 3, HD), 1, 0, 2, 3), 8, 3 * T, HD); k8, v8 = tr(k, 1, 0, 2), tr(v, 1, 0, 2)
+    rel = clip(op.multiply(rs(mm(xq, g.w("Wr", 384, H), False, True), T, 24, 16), rs(g.inp("rs", (24, 16)), 1, 24, 16)), 8.)
+    bias = op.add(mm(rel, g.inp("bias", (T, 16, N))), rs(g.inp("mask", (T, N)), T, 1, N)); perm = lambda b, n: rs(tr(rs(b, T, 8, 3, n), 1, 0, 2, 3), 8, 3 * T, n)
+    s = op.multiply(op.concat([mm(Q8, g.inp("K", (8, P, HD)), False, True), mm(Q8, k8, False, True)], 2), C(128 ** -.5))
+    a = op.softmax(op.concat([op.add(s, perm(bias, N)), perm(rs(mm(xq, g.inp("sink", (24, H)), False, True), T, 24, 1), 1)], 2), 2)
+    o = op.add(mm(sl(a, 0, P, 2), g.inp("V", (8, P, HD))), mm(sl(a, P, N, 2), v8)); o = rs(tr(rs(o, 8, T, 3, HD), 1, 0, 2, 3), T, 24 * HD)
+    g.out("ar", mm(op.multiply(o, op.sigmoid(mm(xq, g.w("Wg", 24 * HD, H, wt), False, True))), g.w("Wo", H, 24 * HD, wt), False, True))
+    for n, z in (("k_new", k), ("v_new", v), ("k_raw", kr), ("v_raw", vr)): g.out(n, z)
+    return g.model(f"attn_T{T}_P{P}_{'full' if full else 'slide'}")
 def act(z, ax=1):
     ga, up = op.split(z, op.constant(ax), 2).outputs()
     return op.multiply(op.multiply(op.multiply(op.tanh(op.multiply(ga, C(.25))), C(4)), op.sigmoid(ga)), op.multiply(op.tanh(op.multiply(up, C(.04))), C(25)))
@@ -73,11 +89,12 @@ def experts(T, shared=True):
     g = G(); x = g.inp("x", (T, H)) if shared else None; tot = None
     for e in range(K):
         xe = x if shared else g.inp(f"x{e}", (T, H)); y = mm(act(mm(xe, g.w(f"U{e}", 2 * I, H, ov.Type.i4), False, True)), g.w(f"D{e}", H, I, ov.Type.i4), False, True)
-        y = op.multiply(y, g.inp(f"g{e}", (T, 1)))
-        if shared: tot = y if tot is None else op.add(tot, y)
+        if shared: y = op.multiply(y, g.inp(f"g{e}", (T, 1))); tot = y if tot is None else op.add(tot, y)
         else: g.out(f"y{e}", y)
-    if shared: g.out("m_raw", tot); g.out("h", op.add(conv(g, "m", tot, T, H, g.inp("mlp_conv", (4, H))), g.inp("part", (T, H))))
+    if shared: g.out("m", tot)
     return g.model(f"experts_T{T}{'' if shared else '_split'}")
 def head():
     g = G(); h = g.inp("h", (1, H)); blk = [g.inp(f"blk{i}", (1, H)) for i in range(4)]
     y = op.multiply(rms(rs(mix(blk + [h], None, g.inp("out_q", (1, H)), 1, 1), 1, H)), g.inp("out_norm", (1, H))); g.out("logits", mm(y, g.w("Wu", 200058, H), False, True)); return g.model("head")
+def head_core():
+    g = G(); g.out("logits", mm(g.inp("x", (1, H)), g.w("Wu", 200058, H), False, True)); return g.model("head_core")
