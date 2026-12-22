@@ -3,12 +3,14 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 #define H 2304
 typedef struct {
   int64_t nb, full, loop, bound;                                   // blocks in the bank before this visit
   const float *in_norm, *attn_q, *mlp_q, *mlp_norm, *msg_q, *attn_conv, *mlp_conv, *bias; const uint16_t *router, *down, *forget, *gain;
   float *h, *hn, *blk[4], *bank[2], *part, *a_st, *m_st, *out, *outn; // hn/blk/bank/outn are rms-normalised states, T x H
   uint16_t *xq, *xk, *xv, *ar, *x, *m;                              // fp16 NPU buffers
+  const uint16_t *fg;                                               // forget and gain weights repacked: [4 gates][2][H/16][64][16]
 } Visit;
 static inline float hs(__m256 v) { __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)); a = _mm_hadd_ps(a, a); return _mm_cvtss_f32(_mm_hadd_ps(a, a)); }
 static float dot(const float *a, const float *b, long n) { __m256 s = _mm256_setzero_ps(), t = s; for (long i = 0; i < n; i += 16) { s = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s); t = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), t); } return hs(_mm256_add_ps(s, t)); }
@@ -81,3 +83,89 @@ void fill_mask(uint16_t *M, long n, long T, long P, long window, uint16_t neg) {
 void gather(const uint16_t *x, const int32_t *tok, long m, uint16_t *dst) { for (long i = 0; i < m; i++) memcpy(dst + i * H, x + tok[i] * (long)H, H * 2); }
 void scatter(const uint16_t *y, const int32_t *tok, const float *w, long m, float *acc) { for (long i = 0; i < m; i++) { float *a = acc + tok[i] * (long)H; __m256 s = _mm256_set1_ps(w[i]); for (long j = 0; j < H; j += 8) _mm256_storeu_ps(a + j, _mm256_fmadd_ps(s, _mm256_cvtph_ps(_mm_loadu_si128((void *)(y + i * H + j))), _mm256_loadu_ps(a + j))); } }
 void to_half(const float *a, uint16_t *b, long n) { to16(a, b, n); }
+
+// ---- up to 8 tokens at once, one thread. Every weight matrix is read once for all tokens, and the part of a gate that only depends on the previous
+// pass (its message) is computed by prep() while the NPU is busy. Same results as pre_attn/route up to rounding
+// Y [n, rows] += X [n, cols] W'; W has `stride` values per row; cols a multiple of 16
+static void mul16(const uint16_t *W, long rows, long cols, long stride, const float *X, int n, float *Y, long ystep) {
+  for (long r = 0; r < rows; r++) { const uint16_t *w = W + r * stride; int t = 0;
+    for (; t + 4 <= n; t += 4) { const float *x0 = X + t * cols, *x1 = x0 + cols, *x2 = x1 + cols, *x3 = x2 + cols; __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+      for (long i = 0; i < cols; i += 16) { __m256 u = _mm256_cvtph_ps(_mm_loadu_si128((void *)(w + i))), v = _mm256_cvtph_ps(_mm_loadu_si128((void *)(w + i + 8)));
+        a0 = _mm256_fmadd_ps(u, _mm256_loadu_ps(x0 + i), a0); b0 = _mm256_fmadd_ps(v, _mm256_loadu_ps(x0 + i + 8), b0); a1 = _mm256_fmadd_ps(u, _mm256_loadu_ps(x1 + i), a1); b1 = _mm256_fmadd_ps(v, _mm256_loadu_ps(x1 + i + 8), b1);
+        a2 = _mm256_fmadd_ps(u, _mm256_loadu_ps(x2 + i), a2); b2 = _mm256_fmadd_ps(v, _mm256_loadu_ps(x2 + i + 8), b2); a3 = _mm256_fmadd_ps(u, _mm256_loadu_ps(x3 + i), a3); b3 = _mm256_fmadd_ps(v, _mm256_loadu_ps(x3 + i + 8), b3); }
+      float *y = Y + t * ystep + r; y[0] += hs(_mm256_add_ps(a0, b0)); y[ystep] += hs(_mm256_add_ps(a1, b1)); y[2 * ystep] += hs(_mm256_add_ps(a2, b2)); y[3 * ystep] += hs(_mm256_add_ps(a3, b3)); }
+    for (; t < n; t++) Y[t * ystep + r] += dot16(w, X + t * cols, cols); }
+}
+// Y [n, H] = Z [n, 64] times a repacked [H/16][64][16] matrix
+static void up64(const uint16_t *W, float (*Z)[64], int n, float (*Y)[H]) {
+  for (int t = 0; t < n; t += 4) for (long c = 0; c < H; c += 16) { const uint16_t *w = W + c * 64; int m = n - t < 4 ? n - t : 4; __m256 a[4], b[4]; for (int j = 0; j < 4; j++) a[j] = b[j] = _mm256_setzero_ps();
+#define ROW(j) { __m256 z = _mm256_broadcast_ss(&Z[t + j][r]); a[j] = _mm256_fmadd_ps(z, u, a[j]); b[j] = _mm256_fmadd_ps(z, v, b[j]); }
+#define ALL(body) for (int r = 0; r < 64; r++) { __m256 u = _mm256_cvtph_ps(_mm_load_si128((void *)(w + r * 16))), v = _mm256_cvtph_ps(_mm_load_si128((void *)(w + r * 16 + 8))); body }
+    if (m == 4) ALL(ROW(0) ROW(1) ROW(2) ROW(3)) else if (m == 3) ALL(ROW(0) ROW(1) ROW(2)) else if (m == 2) ALL(ROW(0) ROW(1)) else ALL(ROW(0))
+    for (int j = 0; j < m; j++) { _mm256_storeu_ps(Y[t + j] + c, a[j]); _mm256_storeu_ps(Y[t + j] + c + 8, b[j]); } }
+}
+static float PM[4][8][H], PZ[4][8][64]; static const Visit *PV[4];                          // prepared messages, their half of the projection, and for which visit
+void prep_reset(void) { PV[0] = PV[1] = PV[2] = PV[3] = 0; }
+static void fetch(const void *p, long n) { for (long i = 0; i < n; i += 64) _mm_prefetch((const char *)p + i, _MM_HINT_T1); }
+void prep(const Visit *v, int i0, int i1, int n) {                                          // gates i0..i1-1 of a coming visit
+  if (i1 == 4) fetch(v->router, 128L * H * 2); if (!v->loop) return;
+  for (int i = i0; i < i1; i++) { float c[8][H]; const uint16_t *d = v->down + i * 64L * 2 * H;
+    for (long t = 0; t < n; t++) { const float *b[2] = {v->bank[0] + t * H, v->bank[1] + t * H}; mix(b, 2, v->msg_q + i * H, PM[i][t]); normalize(PM[i][t], c[t]); }
+    memset(PZ[i], 0, sizeof PZ[i]); mul16(d + H, 64, H, 2 * H, c[0], n, PZ[i][0], 64); for (int r = 0; r < 64; r++) fetch(d + r * 2L * H, H * 2); fetch(v->fg + i * 2L * H * 64, 2L * H * 64 * 2); PV[i] = v; }
+}
+static void gates(const Visit *v, int i, float (*h)[H], int n, int t0) {                    // gate() for tokens t0..t0+n-1
+  float c[8][H], z[8][64], f[8][H], g[8][H]; if (PV[i] != v) prep(v, i, i + 1, t0 + n);
+  for (int t = 0; t < n; t++) { normalize(h[t], c[t]); memcpy(z[t], PZ[i][t0 + t], 256); } mul16(v->down + i * 64L * 2 * H, 64, H, 2 * H, c[0], n, z[0], 64);
+  const uint16_t *w = v->fg + i * 2L * H * 64; up64(w, z, n, f); up64(w + H * 64L, z, n, g);
+  for (int t = 0; t < n; t++) { const float *m = PM[i][t0 + t]; for (int j = 0; j < H; j++) h[t][j] = (1 - tanhf(f[t][j])) * h[t][j] + tanhf(g[t][j]) * m[j]; } PV[i] = 0;
+}
+void pre_attn_few(const Visit *v, int n) {
+  if (n > 8) { _Pragma("omp parallel for schedule(static) num_threads(4)") for (int t = 0; t < n; t++) pre_attn(v, t, t + 1); return; } if (!v->loop) { pre_attn(v, 0, n); return; }
+  uint16_t *o[3] = {v->xq, v->xk, v->xv}; float x0[8][H], x[8][H];
+  for (int i = 0; i < 3; i++) {
+    if (!i || v->full) for (long t = 0; t < n; t++) { const float *st[6]; int k = 0; for (int j = 0; j < v->nb; j++) st[k++] = v->blk[j] + t * H; st[k++] = v->hn + t * H; mix(st, k, v->attn_q + (v->full ? i * H : 0), x0[t]); }
+    memcpy(x, x0, n * sizeof x[0]); gates(v, i, x, n, 0); for (long t = 0; t < n; t++) normed(x[t], v->in_norm + (v->full ? i * H : 0), o[i] + t * H); }
+}
+void route_few(const Visit *v, int n, int32_t *ids, float *ws) {
+  if (n > 8) { _Pragma("omp parallel for schedule(static) num_threads(4)") for (int t = 0; t < n; t++) route(v, t, t + 1, ids, ws); return; }
+  float x[8][H], y[8][H], pr[8][128];
+  for (long t = 0; t < n; t++) { const float *st[6]; int c = 0; float pn[H]; for (int i = 0; i < v->nb; i++) st[c++] = v->blk[i] + t * H; if (v->bound) st[c++] = v->hn + t * H; normalize(v->part + t * H, pn); st[c++] = pn; mix(st, c, v->mlp_q, x[t]); }
+  if (v->loop) gates(v, 3, x, n, 0);
+  for (long t = 0; t < n; t++) { normalize(x[t], y[t]); for (int j = 0; j < H; j++) y[t][j] *= v->mlp_norm[j]; to16(y[t], v->x + t * H, H); }
+  memset(pr, 0, sizeof pr); mul16(v->router, 128, H, H, y[0], n, pr[0], 128);
+  for (long t = 0; t < n; t++) { float s[128], z = 0, *w = ws + t * 8; int32_t *id = ids + t * 8; for (int e = 0; e < 128; e++) { pr[t][e] = 1 / (1 + expf(-pr[t][e])); s[e] = pr[t][e] + v->bias[e]; }
+    for (int j = 0; j < 8; j++) { int b = 0; for (int e = 1; e < 128; e++) if (s[e] > s[b]) b = e; id[j] = b; z += w[j] = pr[t][b]; s[b] = -1e30f; } for (int j = 0; j < 8; j++) w[j] *= 8 / z; }
+}
+// distinct experts of n tokens (ascending) -> ex; g [slots][T] gets each expert's routing weight per token, zero elsewhere. Returns their number
+int plan(const int32_t *ids, const float *ws, int n, int32_t *ex, float *g) {
+  int at[128], u = 0; for (int e = 0; e < 128; e++) at[e] = -1; for (int i = 0; i < n * 8; i++) at[ids[i]] = 0; for (int e = 0; e < 128; e++) if (!at[e]) { ex[u] = e; at[e] = u++; }
+  memset(g, 0, u * 8 * 4); for (int i = 0; i < n * 8; i++) g[at[ids[i]] * 8 + i / 8] = ws[i]; return u;
+}
+void put_gates(const float *g, int k, int K, int T, uint16_t *dst) { for (int i = 0; i < K; i++) for (int t = 0; t < T; t++) dst[i * T + t] = i < k ? _cvtss_sh(g[i * 8 + t], 0) : 0; }
+void sum16(uint16_t *y, const uint16_t *x, long n) { for (long i = 0; i < n; i += 8) _mm_storeu_si128((void *)(y + i), _mm256_cvtps_ph(_mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((void *)(y + i))), _mm256_cvtph_ps(_mm_loadu_si128((void *)(x + i)))), 0)); }
+// scale factors of the chosen experts into the fixed buffer of a request: [k, 2, H]
+void put_scales(const uint16_t *all, const int32_t *ex, int k, uint16_t *dst) { for (int i = 0; i < k; i++) memcpy(dst + i * 2L * H, all + ex[i] * 2L * H, H * 4); }
+// ---- draft head and sampling
+// k largest of x[0..n), sorted; x is fp16 or fp32
+static void top(const uint16_t *h, const float *f, long n, long off, int k, int32_t *id, float *val) {
+  int m = 0; float thr = -1e30f; for (long i = 0; i < n; i += 8) {
+    float t[8]; __m256 v; if (i + 8 <= n) v = h ? _mm256_cvtph_ps(_mm_loadu_si128((void *)(h + i))) : _mm256_loadu_ps(f + i);
+    else { float u[8]; for (int j = 0; j < 8; j++) u[j] = i + j < n ? (h ? _cvtsh_ss(h[i + j]) : f[i + j]) : -1e30f; v = _mm256_loadu_ps(u); }
+    int hit = _mm256_movemask_ps(_mm256_cmp_ps(v, _mm256_set1_ps(thr), _CMP_GT_OQ)); if (!hit) continue; _mm256_storeu_ps(t, v);
+    for (; hit; hit &= hit - 1) { int j = __builtin_ctz(hit); if (m == k && t[j] <= val[k - 1]) continue; int p = m < k ? m++ : k - 1; for (; p > 0 && val[p - 1] < t[j]; p--) { val[p] = val[p - 1]; id[p] = id[p - 1]; } val[p] = t[j]; id[p] = off + i + j; }
+    if (m == k) thr = val[k - 1]; }
+}
+void top16(const uint16_t *x, long n, int k, int32_t *id, float *val) { top(x, 0, n, 0, k, id, val); }
+// one step of the recurrent head: base logits + INT8 table x latent (256), then the k best
+void draft_step(const uint16_t *base, const int8_t *W, const float *s, const float *b, const int32_t *sum, const float *latent, long nv, int k, int32_t *id, float *val) {
+  uint8_t u[256] __attribute__((aligned(32))); for (int i = 0; i < 256; i++) u[i] = (uint8_t)(int)(lrintf(latent[i] * 127) + 128);   // latent is a tanh
+  enum { P = 4 }; int32_t ids[P][64]; float vals[P][64]; long c = (nv / P + 7) & ~7L;
+  _Pragma("omp parallel for schedule(static, 1) num_threads(P)") for (int p = 0; p < P; p++) {
+    long lo = p * c, hi = p == P - 1 ? nv : lo + c; float *col = aligned_alloc(32, ((hi - lo + 15) & ~7L) * 4);
+    for (long r = lo; r < hi; r++) { __m256i a = _mm256_setzero_si256(), d = a; const int8_t *w = W + r * 256;
+      for (int i = 0; i < 256; i += 64) { a = _mm256_dpbusd_avx_epi32(a, _mm256_load_si256((void *)(u + i)), _mm256_loadu_si256((void *)(w + i))); d = _mm256_dpbusd_avx_epi32(d, _mm256_load_si256((void *)(u + i + 32)), _mm256_loadu_si256((void *)(w + i + 32))); }
+      a = _mm256_add_epi32(a, d); __m128i q = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1)); q = _mm_hadd_epi32(q, q); q = _mm_hadd_epi32(q, q);
+      col[r - lo] = _cvtsh_ss(base[r]) + b[r] + (_mm_cvtsi128_si32(q) - 128 * sum[r]) * s[r] / 127; }
+    top(0, col, hi - lo, lo, k, ids[p], vals[p]); free(col); }
+  int at[P] = {0}; for (int i = 0; i < k; i++) { int m = -1; for (int p = 0; p < P; p++) if (at[p] < k && (m < 0 || vals[p][at[p]] > vals[m][at[m]])) m = p; id[i] = ids[m][at[m]]; val[i] = vals[m][at[m]++]; }
+}

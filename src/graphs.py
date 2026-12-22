@@ -94,8 +94,37 @@ def experts(T, shared=True, rep=4):
         else: g.out(f"y{e}", y)
     if shared: g.out("m", sl(tot, 0, T, 0) if rep > 1 else tot)
     return g.model(f"experts_T{T}{'' if shared else '_split'}")
+def experts_multi(T, K):
+    """K distinct experts, each applied to all T tokens; g{e} [T, 1] holds the routing weights (0 where a token did not pick the expert).
+    One packed tensor per expert, sliced in the graph, would save binding time but runs 60 times slower."""
+    g = G(); x = g.inp("x", (T, H)); tot = None
+    for e in range(K):
+        y = op.multiply(mm(act(mm(x, g.w(f"U{e}", 2 * I, H, ov.Type.i4), False, True)), g.w(f"D{e}", H, I, ov.Type.i4), False, True), g.inp(f"g{e}", (T, 1))); tot = y if tot is None else op.add(tot, y)
+    g.out("m", tot); return g.model(f"experts_T{T}_K{K}")
+def draft(P, B=8, wt=ov.Type.i4, FF=9216):
+    """The checkpoint's DSpark block drafter: B slots (last token, then masks) attend to the main model's states (K{l}, V{l} [8, P, 128], from
+    draft_context) and to each other. Returns the normalised block states. New context must go through the cache: computing its keys in this
+    same graph and joining them to the block's gives wrong states on this compiler, although the keys themselves come out right."""
+    g = G(); x = g.inp("x", (B, H)); N = P + B; c, s = g.inp("b.cos", (B, 1, 64)), g.inp("b.sin", (B, 1, 64)); mask = rs(g.inp("mask", (1, N)), 1, 1, N)
+    def rope(y): a, b = op.split(y, op.constant(2), 2).outputs(); return op.concat([op.subtract(op.multiply(a, c), op.multiply(b, s)), op.add(op.multiply(b, c), op.multiply(a, s))], 2)
+    for l in range(3):
+        w = lambda n, r, c, y: mm(y, g.w(f"{l}.{n}", r, c, wt), False, True); nm = lambda n, d: g.inp(f"{l}.{n}", (1, d)); hd = lambda y, t, h: rs(y, t, h, HD)
+        y = op.multiply(rms(x, True), nm("n1", H)); q = rope(op.multiply(rms(hd(w("q", 3072, H, y), B, 24)), rs(nm("qn", HD), 1, 1, HD))); k = rope(op.multiply(rms(hd(w("k", 1024, H, y), B, 8)), rs(nm("kn", HD), 1, 1, HD))); v = hd(w("v", 1024, H, y), B, 8)
+        t3 = lambda a: tr(a, 1, 0, 2); Q8 = rs(tr(rs(q, B, 8, 3, HD), 1, 0, 2, 3), 8, 3 * B, HD); kn, vn = t3(k), t3(v)
+        a = op.softmax(op.add(op.multiply(op.concat([mm(Q8, g.inp(f"K{l}", (8, P, HD)), False, True), mm(Q8, kn, False, True)], 2), C_(128 ** -.5)), mask), 2)
+        o = op.add(mm(sl(a, 0, P, 2), g.inp(f"V{l}", (8, P, HD))), mm(sl(a, P, N, 2), vn)); o = rs(tr(rs(o, 8, B, 3, HD), 1, 0, 2, 3), B, 3072); x = op.add(x, w("o", H, 3072, o))
+        y = op.multiply(rms(x, True), nm("n2", H)); x = op.add(x, w("dn", H, FF, op.multiply(op.swish(w("gt", FF, H, y), C_(1.)), w("up", FF, H, y))))
+    g.out("h", op.multiply(rms(x, True), g.inp("norm", (1, H)))); return g.model(f"draft_P{P}")
+C_ = C
+def draft_context(C, wt=ov.Type.i4):
+    """only the draft's keys and values for C tokens of the main model's states (prompts)"""
+    g = G(); cos, sin = g.inp("c.cos", (C, 1, 64)), g.inp("c.sin", (C, 1, 64))
+    for l in range(3):
+        cx = g.inp(f"ctx{l}", (C, H)); w = lambda n: rs(mm(cx, g.w(f"{l}.{n}", 1024, H, wt), False, True), C, 8, HD); a, b = op.split(op.multiply(rms(w("kc")), rs(g.inp(f"{l}.knc", (1, HD)), 1, 1, HD)), op.constant(2), 2).outputs()
+        g.out(f"kc{l}", op.concat([op.subtract(op.multiply(a, cos), op.multiply(b, sin)), op.add(op.multiply(b, cos), op.multiply(a, sin))], 2)); g.out(f"vc{l}", w("vc"))
+    return g.model(f"draft_context_C{C}")
 def head():
     g = G(); h = g.inp("h", (1, H)); blk = [g.inp(f"blk{i}", (1, H)) for i in range(4)]
     y = op.multiply(rms(rs(mix(blk + [h], None, g.inp("out_q", (1, H)), 1, 1), 1, H)), g.inp("out_norm", (1, H))); g.out("logits", mm(y, g.w("Wu", 200058, H), False, True)); return g.model("head")
-def head_core():
-    g = G(); g.out("logits", mm(g.inp("x", (1, H)), g.w("Wu", 200058, H), False, True)); return g.model("head_core")
+def head_core(T=1):
+    g = G(); g.out("logits", mm(g.inp("x", (T, H)), g.w("Wu", 200058, H), False, True)); return g.model("head_core")

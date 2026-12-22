@@ -1,0 +1,6 @@
+import sys, time, os, numpy as np; sys.path.insert(0, "src"); from runtime import LIB, ptr, NV
+z = np.load("models/i4cw/draft.npz"); w = {k: np.ascontiguousarray(z[k]) for k in ("w2", "w2_s", "w2_b", "w2_sum", "rnn", "rnn_b")}; rng = np.random.default_rng(0); base = rng.normal(0, 3, (8, NV)).astype(np.float16); lat = np.tanh(rng.normal(size=256)).astype(np.float32); ids, val = np.zeros(64, np.int32), np.zeros(64, np.float32)
+def med(f, n=40): t = []; [(lambda a: (f(), t.append(time.perf_counter() - a)))(time.perf_counter()) for _ in range(n)]; return f"{np.median(t)*1e3:.2f} ms (p10 {np.percentile(t, 10)*1e3:.2f})"
+f = lambda: LIB.draft_step(ptr(base), ptr(w["w2"]), ptr(w["w2_s"]), ptr(w["w2_b"]), ptr(w["w2_sum"]), ptr(lat), NV, 64, ptr(ids), ptr(val))
+print("draft_step", med(f)); st = np.zeros(512, np.float32); print("rnn small part", med(lambda: w["rnn"][:, :512] @ st)); h = np.zeros((8, 4608), np.float32); print("rnn block part", med(lambda: h @ w["rnn"][:, 512:].T)); print("top16 k=64", med(lambda: LIB.top16(ptr(base), NV, 64, ptr(ids), ptr(val))))
+r = base[0].astype(np.float32) + w["w2_b"] + (w["w2"].astype(np.float32) @ np.rint(lat * 127)) * w["w2_s"] / 127; f(); print("same best tokens as numpy:", np.array_equal(ids[:20], np.argsort(-r)[:20]), "largest value error", np.abs(val[:20] - np.sort(r)[::-1][:20]).max())
