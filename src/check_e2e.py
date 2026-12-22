@@ -1,6 +1,7 @@
-import sys, time, numpy as np; sys.path.insert(0, "src"); from runtime import Engine
+import os
+import sys, time, numpy as np; sys.path.insert(0, "src"); from gpu import open_engine
 tr = np.load("cache/trace.npz"); ids, ref = tr["ids"], tr["logits"]; N = int(sys.argv[1]); mem = lambda: int(next(l for l in open("/proc/meminfo") if "MemAvailable" in l).split()[1]) / 1048576
-m0 = mem(); e = Engine("models/i4cw"); print(f"RAM used by the engine: {m0-mem():.1f} GiB, still available {mem():.1f} GiB", flush=True)
+m0 = mem(); e = open_engine("models/i4cw", gpu="NPU_ONLY" not in os.environ); print(f"RAM used by the engine: {m0-mem():.1f} GiB, still available {mem():.1f} GiB", flush=True)
 ls = lambda x: x - np.logaddexp.reduce(x.astype(np.float64)); kl, ag, nll, nr = [], [], [], []; t = time.time()
 for i in range(N):
     q, p = ls(e.forward([int(ids[i])])), ls(ref[i]); kl.append((np.exp(p) * (p - q)).sum()); ag.append(q.argmax() == p.argmax())

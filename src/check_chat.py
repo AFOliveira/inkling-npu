@@ -1,7 +1,7 @@
 """Conversation state after guessing, a cut-off answer and a stopped answer: the kept tokens replayed into a fresh context must predict the same."""
 import os; os.environ["OPENBLAS_NUM_THREADS"] = "1"
-import sys, numpy as np; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import chat; from runtime import Engine
-c = chat.Chat(Engine("models/i4cw"), temp=.7, seed=5); e = c.e; kept, last = [], []; run, commit = e.run, e.commit; e.run = lambda t: (last.__setitem__(slice(None), t), run(t))[1]; e.commit = lambda k: (kept.extend(last[:k]), commit(k))[1]
+import sys, numpy as np; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import chat; from gpu import open_engine
+c = chat.Chat(open_engine("models/i4cw", gpu="NPU_ONLY" not in os.environ), temp=.7, seed=5); e = c.e; kept, last = [], []; run, commit = e.run, e.commit; e.run = lambda t: (last.__setitem__(slice(None), t), run(t))[1]; e.commit = lambda k: (kept.extend(last[:k]), commit(k))[1]
 def turn(q, m, stop=None):
     t = ""
     for i, (_, x) in enumerate(c.reply(q, m)):

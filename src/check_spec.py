@@ -1,7 +1,7 @@
 """Batches of up to 8 tokens with late commit and roll-back, against the CPU reference; then the NPU draft against the same draft in PyTorch (cache/gen*.npz)."""
 import os; os.environ["OPENBLAS_NUM_THREADS"] = "1"
-import sys, time, numpy as np; sys.path.insert(0, "src"); from runtime import Engine, NV
-z = np.load("cache/trace.npz"); ids, ref = z["ids"].tolist(), z["logits"]; e = Engine("models/i4cw"); print({T: len(S["v"]) for T, S in e.stage.items()}, f"{int(open('/proc/self/statm').read().split()[1]) * 4096 / 2**30:.1f} GiB resident")
+import sys, time, numpy as np; sys.path.insert(0, "src"); from runtime import NV; from gpu import open_engine
+z = np.load("cache/trace.npz"); ids, ref = z["ids"].tolist(), z["logits"]; e = open_engine("models/i4cw", gpu="NPU_ONLY" not in os.environ); print(type(e).__name__, f"{int(open('/proc/self/statm').read().split()[1]) * 4096 / 2**30:.1f} GiB resident")
 ls = lambda x: x - np.logaddexp.reduce(x.astype(np.float64)); cap = lambda x: np.tanh(x.astype(np.float64) / 30) * 30; rng = np.random.default_rng(1); e.forward(ids[:40]); K, A, tm = [], [], {}
 while e.n < 170:
     n = int(rng.integers(2, 9)); k = int(rng.integers(1, n + 1)); junk = ids[e.n:e.n + k] + rng.integers(0, NV, n - k).tolist(); t = time.perf_counter(); y = e.check(junk); tm.setdefault(n, []).append(time.perf_counter() - t)     # tokens after the first k are wrong and must leave no trace

@@ -16,6 +16,7 @@ LIB.plan.argtypes, LIB.plan.restype = [PTR, PTR, ctypes.c_int, PTR, PTR], ctypes
 LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
 TAPS = {5: 0, 23: 1, 41: 2}                                                  # visits whose input states the draft model reads; its 4th input is the final norm output
 class Engine:
+    COST, DRAFT = (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46), .17              # time for a batch of n tokens, and for a draft, relative to one token (measured)
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True):
         t0 = time.time(); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
         s.P0, s.PS, s.PF = 511, 1023, ctx_len - 1; s.n = 0; s.time = dict(attn=0., experts=0., host=0., head=0., steps=0); s.pool = ThreadPoolExecutor(4); s.level = 0; s.trace = s.draft = None; s.ex, s.gw = np.zeros(128, np.int32), np.zeros((128, 8), np.float32)
@@ -171,6 +172,8 @@ class Engine:
     def check(s, toks):
         """run up to 8 tokens without keeping them; returns their raw logits. commit(k) then keeps the first k."""
         s.run(toks); t = time.perf_counter(); r, x, y = s.head8[0]; x[:len(toks)] = s.feat[:, 3]; r.infer(); s.time["head"] += time.perf_counter() - t; return y[:len(toks)]
+    def output(s, x): r, hx, y = s.head8[1]; hx[:] = x; r.infer(); return y     # output layer for the draft model
+    def link(s, d, y, i, lat, ids, val): LIB.draft_step(ptr(y[i]), ptr(d.w2), ptr(d.w2s), ptr(d.w2b), ptr(d.w2n), ptr(lat), NV, 64, ptr(ids), ptr(val))     # best 64 for guess i
     def run(s, toks):
         n = len(toks); T = next(T for T in (1, *FEW, CHUNK) if n <= T); S = s.stage[T]; pos, tm, pc = s.n, s.time, time.perf_counter; t0 = pc(); assert pos + n <= s.PF + 1, "context full"
         LIB.prep_reset(); win = s.windows(pos, T); s.now = (S, n, win); few = T in FEW
@@ -234,26 +237,37 @@ class Draft:
                 if n not in b: d.T.setdefault(n, t)
             d.req[C] = (r, b)
         d.req[0][1]["x"][1:] = z["mask"]; d.reset()
-    def reset(d): d.n, d.new, d.ctx = 0, [], None
+    def reset(d): d.join(); d.n, d.new, d.ctx, d.ahead, d.junk = 0, [], None, None, 0
+    job = None
+    def join(d):
+        if d.job: d.job.result(); d.job = None
     def add(d, feat, pos):
         """states of newly kept tokens; long stretches go to the draft's cache right away"""
+        if d.ahead is not None: d.join(); k = len(feat); d.ctx = d.actx[k - 1]; d.n += k; d.junk = len(d.ahead) - k; d.ahead = None; return
         d.new.append(feat.copy())
         while sum(map(len, d.new)) > d.C: d.absorb(CHUNK)
     def absorb(d, C):
-        r, b = d.req[C]; f = np.concatenate(d.new); m = min(C, len(f)); d.new = [f[m:]] if len(f) > m else []; x = np.einsum("lt,nth->lnh", d.mix, f[:m], optimize=True); x = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6) * d.cn[:, None]; d.ctx = x[3, -1]
+        f = np.concatenate(d.new); m = min(C, len(f)); d.new = [f[m:]] if len(f) > m else []; d.ctx = d.context(C, f[:m])[-1]; d.n += m; d.junk = 0
+    def start(d, feat):
+        """context of tokens that may still be dropped, on another thread while the main model's output layer runs; add() then keeps the first k"""
+        d.join(); d.ahead = None
+        if not d.new and len(feat) <= d.C: d.ahead = feat; d.job = d.e.pool.submit(lambda: setattr(d, "actx", d.context(d.C, feat)))
+    def context(d, C, f):
+        """keys and values of these states into the cache at d.n..; returns the 4th mix, which the recurrent head reads"""
+        r, b = d.req[C]; m = len(f); x = np.stack([sum(w * f[:, i] for i, w in enumerate(r)) for r in d.mix]); x = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6) * d.cn[:, None]
         for l in range(3): b[f"ctx{l}"][:m] = x[l]
         d.rope(b, "c", d.n, C); r.infer()
         for l, (K, V) in enumerate(d.kv): LIB.kv_put(ptr(K.data), ptr(b[f"kc{l}"]), d.P, d.n, m); LIB.kv_put(ptr(V.data), ptr(b[f"vc{l}"]), d.P, d.n, m)
-        d.n += m
+        return x[3]
     def rope(d, b, n, pos, T): a = (pos + np.arange(T))[:, None] * d.fr; b[n + ".cos"][:, 0] = np.cos(a); b[n + ".sin"][:, 0] = np.sin(a)
     def guess(d, last, pick, stop):
         """guess what follows token `last`. pick(ids, values) -> (token, its distribution); stop(confidences) -> bool ends the chain early."""
         e, pc = d.e, time.perf_counter; t0 = pc(); r, b = d.req[0]
         if d.new: d.absorb(d.C)
-        b["mask"][0, :d.P] = -1e4; b["mask"][0, :min(d.n, d.P)] = 0; d.rope(b, "b", d.n, d.B); b["x"][0] = e.emb[last]; r.infer()
-        h = b["h"].astype(np.float32); hr, hx, hy = e.head8[1]; hx[:] = b["h"]; hr.infer(); t1 = pc(); st = np.zeros(256, np.float32); fixed = h @ d.rnn[:, 512:512 + H].T + d.rnn[:, 512 + H:] @ d.ctx + d.rb; out, prev = [], last; ids, val, conf = np.zeros(64, np.int32), np.zeros(64, np.float32), []
+        b["mask"][0, :d.P] = -1e4; b["mask"][0, :min(d.n, d.P)] = 0; b["mask"][0, (d.n + np.arange(d.junk)) % d.P] = -1e4; d.rope(b, "b", d.n, d.B); b["x"][0] = e.emb[last]; r.infer()
+        h = b["h"].astype(np.float32); hy = e.output(b["h"]); t1 = pc(); st = np.zeros(256, np.float32); fixed = h @ d.rnn[:, 512:512 + H].T + d.rnn[:, 512 + H:] @ d.ctx + d.rb; out, prev = [], last; ids, val, conf = np.zeros(64, np.int32), np.zeros(64, np.float32), []
         for i in range(1, d.B):
             j = fixed[i] + d.rnn[:, :512] @ np.concatenate([st, d.w1[prev].astype(np.float32)]); g = 1 / (1 + np.exp(-j[:256])); st = (g * st + (1 - g) * np.tanh(j[256:512])).astype(np.float32); lat = np.ascontiguousarray(np.tanh(j[512:]), np.float32)
-            LIB.draft_step(ptr(hy) + i * NV * 2, ptr(d.w2), ptr(d.w2s), ptr(d.w2b), ptr(d.w2n), ptr(lat), NV, 64, ptr(ids), ptr(val)); v = np.tanh(val / 30) * 30; p = np.exp(v - v[0]); conf.append(float(p[0] / p.sum())); tok, q = pick(ids.copy(), v); prev = tok; out.append((tok, q))
+            e.link(d, hy, i, lat, ids, val); v = np.tanh(val / 30) * 30; p = np.exp(v - v[0]); conf.append(float(p[0] / p.sum())); tok, q = pick(ids.copy(), v); prev = tok; out.append((tok, q))
             if stop(conf): break
         e.time["draft"] = e.time.get("draft", 0) + pc() - t0; e.time["chain"] = e.time.get("chain", 0) + pc() - t1; return out, conf

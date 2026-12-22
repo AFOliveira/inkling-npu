@@ -1,0 +1,212 @@
+// Inkling 2 Mini on the Arc iGPU: one layer visit is a chain of these kernels. States are fp32, weights INT4/INT8/fp16, matrix inputs fp16.
+// Everything stays on the GPU between visits, including the choice of experts. Tokens t of a batch sit at positions pos+t; caches are rings indexed by
+// position, so dropping tokens at the end of a batch only means not advancing pos.
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#define SG __attribute__((intel_reqd_sub_group_size(16)))
+#define H 2304
+#define I 1152
+#define L get_sub_group_local_id()
+#define RF8(p) as_float8(intel_sub_group_block_read8((global const uint *)(p)))
+#define RF1(p) as_float(intel_sub_group_block_read((global const uint *)(p)))
+#define RH8(p) as_half8(intel_sub_group_block_read_us8((global const ushort *)(p)))
+#define WF8(p, v) intel_sub_group_block_write8((global uint *)(p), as_uint8(v))
+#define WH8(p, v) intel_sub_group_block_write_us8((global ushort *)(p), as_ushort8(v))
+#define F8(x) convert_float8(x)
+// per layer, fp32: norms, queries, short-convolution taps; fp16: the small matrices
+#define IN_NORM 0
+#define ATTN_Q (3 * H)
+#define MLP_Q (6 * H)
+#define MLP_NORM (7 * H)
+#define ATTN_CONV (8 * H)
+#define MLP_CONV (12 * H)
+#define MSG_Q (16 * H)
+#define K_CONV (20 * H)
+#define V_CONV (20 * H + 4096)
+#define GATE_BIAS (20 * H + 8192)
+#define SINK 0
+#define KDYN (24 * H)
+#define VDYN (56 * H)
+#define ROUTER (88 * H)
+#define DOWN (216 * H)
+#define FG (728 * H)
+#define RP (1240 * H)
+// rows of the big INT8 matrix: q 3072, out gate 3072, relative 384, k 1024, v 1024
+#define R_G 3072
+#define R_R 6144
+#define R_K 6528
+#define R_V 7552
+#define ROWS 8576
+#define XS 16.f                                   /* matrix inputs are stored divided by this, so that partial sums stay inside fp16 */
+inline float sum8(float8 v) { float4 a = v.lo + v.hi; float2 b = a.lo + a.hi; return b.x + b.y; }
+inline half hsum8(half8 v) { half4 a = v.lo + v.hi; half2 b = a.lo + a.hi; return b.x + b.y; }
+// sums over a work group of 18 sub-groups, each holding 128 of the H values
+inline void wsum(local float *S, float *a, int n) {
+  int s = get_sub_group_id(), l = L; for (int i = 0; i < n; i++) { float v = sub_group_reduce_add(a[i]); if (!l) S[s * 8 + i] = v; }
+  barrier(CLK_LOCAL_MEM_FENCE); for (int i = 0; i < n; i++) a[i] = sub_group_reduce_add(S[l * 8 + i] + (l < 2 ? S[(16 + l) * 8 + i] : 0.f)); barrier(CLK_LOCAL_MEM_FENCE);
+}
+inline void softmax(float *a, int n) { float m = -1e30f, z = 0; for (int i = 0; i < n; i++) m = fmax(m, a[i]); for (int i = 0; i < n; i++) z += a[i] = exp((a[i] - m) / 48); for (int i = 0; i < n; i++) a[i] /= z; }
+inline float inv(float ss) { return rsqrt(ss / H + 1e-6f); }
+// Loop gates: x <- (1 - tanh f) x + tanh(g) m, where f and g are low-rank (64) functions of both, normalised. Three kernels, because the small matrices
+// are quick to multiply but slow to wait for: `pre`/`route` leave x and m in GX [gate][t][2][H], gate_down spreads the 64 rows over threads, gate_up applies
+SG kernel void gate_down(global const half *HB, global const float *GX, global const float *GS, global float *GZ, int i0, int ni) {
+  int r = get_group_id(0), i = i0 + get_group_id(1) % ni, t = get_group_id(1) / ni; global const half *d = HB + DOWN + (i * 64 + r) * 2 * H; global const float *x = GX + (i * MT + t) * 2 * H; float a = 0, b = 0;
+  for (int c = 0; c < H; c += 256) { half8 u = RH8(d + c), v = RH8(d + c + 128), p = RH8(d + H + c), q = RH8(d + H + c + 128); a += sum8(F8(u) * RF8(x + c)) + sum8(F8(v) * RF8(x + c + 128)); b += sum8(F8(p) * RF8(x + H + c)) + sum8(F8(q) * RF8(x + H + c + 128)); }
+  a = sub_group_reduce_add(a * GS[(i * MT + t) * 2] + b * GS[(i * MT + t) * 2 + 1]); if (!L) GZ[(i * MT + t) * 64 + r] = a;
+}
+inline void experts_input(global half *X, global half *XE, int t, int s, float8 x) {     // plain for the router, evens first within 32 columns for INT4 bytes
+  int l = L; half8 e = convert_half8(x / XS); WH8(X + t * H + s * 128, e); global half *d = XE + t * H + s * 128 + l / 2 + (l & 1) * 16;
+  d[0] = e.s0; d[8] = e.s1; d[32] = e.s2; d[40] = e.s3; d[64] = e.s4; d[72] = e.s5; d[96] = e.s6; d[104] = e.s7;
+}
+SG kernel void gate_up(global const half *HB, global const float *FB, global const float *GX, global const float *GZ, global half *X, global half *XE, int i0, int ni, int full) {
+  int i = i0 + get_group_id(1) % ni, t = get_group_id(1) / ni, s = get_sub_group_id(), l = L; global const half *w = HB + FG + i * 128 * H + s * 4096; float4 f = 0, g = 0; float4 z = as_float4(intel_sub_group_block_read4((global const uint *)(GZ + (i * MT + t) * 64))); float zb[64];
+#define ZB(k) zb[k] = sub_group_broadcast(z.s0, k); zb[16 + k] = sub_group_broadcast(z.s1, k); zb[32 + k] = sub_group_broadcast(z.s2, k); zb[48 + k] = sub_group_broadcast(z.s3, k);
+  ZB(0) ZB(1) ZB(2) ZB(3) ZB(4) ZB(5) ZB(6) ZB(7) ZB(8) ZB(9) ZB(10) ZB(11) ZB(12) ZB(13) ZB(14) ZB(15)
+#define UP(b) for (int r = 0; r < 64; r += 32) { half8 u[8]; for (int j = 0; j < 4; j++) { u[j] = RH8(w + b * 1024 + (r + j * 8) * 16); u[4 + j] = RH8(w + 64 * H + b * 1024 + (r + j * 8) * 16); } \
+    for (int j = 0; j < 4; j++) { int k = r + j * 8; float8 q = (float8)(zb[k], zb[k + 1], zb[k + 2], zb[k + 3], zb[k + 4], zb[k + 5], zb[k + 6], zb[k + 7]); f.s##b += sum8(F8(u[j]) * q); g.s##b += sum8(F8(u[4 + j]) * q); } }
+  UP(0) UP(1) UP(2) UP(3)
+#define RF4(p) as_float4(intel_sub_group_block_read4((global const uint *)(p)))
+  global const float *x0 = GX + (i * MT + t) * 2 * H + s * 64; float4 x = (1 - tanh(f)) * RF4(x0) + tanh(g) * RF4(x0 + H); x *= inv(work_group_reduce_add(dot(x, x))) * RF4(FB + (i == 3 ? MLP_NORM : IN_NORM + (full ? i : 0) * H) + s * 64); half4 e = convert_half4(x / XS);
+  intel_sub_group_block_write_us4((global ushort *)(X + ((i == 3 ? 0 : i) * MT + t) * H + s * 64), as_ushort4(e)); if (i == 3) { global half *d = XE + t * H + s * 64 + l / 2 + (l & 1) * 16; d[0] = e.s0; d[8] = e.s1; d[32] = e.s2; d[40] = e.s3; }
+}
+inline void to_gate(global float *GX, global float *GS, int i, int t, int s, float8 x, float8 m, local float *S) {
+  global float *g = GX + (i * MT + t) * 2 * H + s * 128; WF8(g, x); WF8(g + H, m); float a[2] = {sum8(x * x), sum8(m * m)}; wsum(S, a, 2); if (!s && L < 2) GS[(i * MT + t) * 2 + L] = inv(a[L]);
+}
+#define ST(i) ((i) * MT * H + t * H + s * 128)
+SG kernel void start(global const float *IN, global float *HS, global float *HN, local float *S) {
+  int t = get_group_id(1), s = get_sub_group_id(); float8 x = RF8(IN + t * H + s * 128); float a[1] = {sum8(x * x)}; wsum(S, a, 1); WF8(HS + t * H + s * 128, x); WF8(HN + t * H + s * 128, x * inv(a[0]));
+}
+// residual attention, loop gates and norms -> matrix inputs X [query|key|value][t][H].  cfg = blocks before this visit, source state, message states 0 and 1
+SG kernel void pre(global const float *HN, global const float *FB, global half *X, global float *GX, global float *GS, int4 blk, int4 cfg, int full, int loop, local float *S) {
+  int ni = full || loop ? 3 : 1, i = get_group_id(1) % ni, t = get_group_id(1) / ni, s = get_sub_group_id(), n = cfg.x + 1, id[5] = {blk.x, blk.y, blk.z, blk.w, 0}; id[cfg.x] = cfg.y; float a[8], b[2];
+  float8 q = RF8(FB + ATTN_Q + (full ? i : 0) * H + s * 128); for (int k = 0; k < n; k++) a[k] = sum8(RF8(HN + ST(id[k])) * q);
+  if (loop) { q = RF8(FB + MSG_Q + i * H + s * 128); a[n] = sum8(RF8(HN + ST(cfg.z)) * q); a[n + 1] = sum8(RF8(HN + ST(cfg.w)) * q); }
+  wsum(S, a, n + 2 * loop); if (loop) { b[0] = a[n]; b[1] = a[n + 1]; softmax(b, 2); } softmax(a, n);
+  float8 x = 0; for (int k = 0; k < n; k++) x += a[k] * RF8(HN + ST(id[k]));
+  if (loop) { to_gate(GX, GS, i, t, s, x, b[0] * RF8(HN + ST(cfg.z)) + b[1] * RF8(HN + ST(cfg.w)), S); return; }
+  a[0] = sum8(x * x); wsum(S, a, 1); WH8(X + (i * MT + t) * H + s * 128, convert_half8(x * inv(a[0]) / XS * RF8(FB + IN_NORM + (full ? i : 0) * H + s * 128)));
+}
+// Y [t][rows] = X W' for INT8 rows: 4 rows and up to 8 tokens per pass. The decoded weights stay in registers for both groups of 4 tokens: going through
+// them twice fetches them from memory twice, because all threads together overflow the GPU cache.
+// Sums are fp32 (3% slower than fp16): with fp16 the result depended on how tokens were grouped, which could tip a near-tie between experts
+#define MAD8(w, x, a) (a + convert_float(hsum8(w * x)))
+#define X4(n, o) half8 x[n]; for (int j = 0; j < n; j++) x[j] = RH8(x0 + (t + o + j) * cols + c); for (int r = 0; r < 4; r++) for (int j = 0; j < n; j++) a[r][o + j] = MAD8(w[r], x[j], a[r][o + j]);
+#define ROWS8(N, A, B, CV) { float a[4][N]; for (int r = 0; r < 4; r++) for (int j = 0; j < N; j++) a[r][j] = 0; \
+  for (int c = 0; c < cols; c += 128) { half8 w[4]; for (int r = 0; r < 4; r++) w[r] = convert_half8(as_char8(intel_sub_group_block_read_uc8(W + r * cols + c))); { X4(A, 0) } B } \
+  for (int r = 0; r < 4; r++) for (int j = 0; j < N; j++) { float v = sub_group_reduce_add(a[r][j]); if (!L) Y[(t + j) * step + row + r] = CV(v * s0[r]); } }
+#define ROWS8K(name, TY, CV) SG kernel void name(global const uchar *W0, global const float *sc0, global const half *X, global TY *Y, global const int *U, int cols, int step, int multi) { \
+  int row = get_group_id(0) * 4, T = U[0]; global const uchar *W = W0 + (long)row * cols; global const float *s0 = sc0 + row; global const half *x0 = X + (multi && row >= R_K ? (row >= R_V ? 2 : 1) * MT * H : 0); \
+  int t = get_group_id(1) * 8; switch (min(8, T - t)) { case 1: ROWS8(1, 1, , CV) break; case 2: ROWS8(2, 2, , CV) break; case 3: ROWS8(3, 3, , CV) break; case 4: ROWS8(4, 4, , CV) break; case 5: case 6: ROWS8(6, 3, { X4(3, 3) }, CV) break; default: ROWS8(8, 4, { X4(4, 4) }, CV) } }
+ROWS8K(rows8, float, )
+ROWS8K(logits, half, convert_half)
+// draft model, one link of its chain: logits of slot i plus a bias from the recurrent state, INT8 table [rows][256] times latent
+SG kernel void draft_link(global const uchar *W0, global const float *sc, global const float *bias, global const half *base, global const half *lat, global half *Y, global const int *U, int step) {
+  int row = get_group_id(0) * 8; half8 x = RH8(lat), z = RH8(lat + 128); global const half *b = base + U[2] * step + row; float o = 0;
+  for (int r = 0; r < 8; r++) { uchar16 u = intel_sub_group_block_read_uc16(W0 + (row + r) * 256); half8 p = convert_half8(as_char8(u.lo)), q = convert_half8(as_char8(u.hi)); float a = 0; a = MAD8(p, x, a); a = MAD8(q, z, a); float v = sub_group_reduce_add(a); if (L == r) o = v; }
+  int r = L; if (r < 8 && row + r < step) Y[row + r] = convert_half(convert_float(b[r]) + bias[row + r] + o * sc[row + r]);
+}
+// fp16 rows: sink scores (24) from the query input, dynamic taps for keys and values (32 each, global layers only)
+SG kernel void rows16(global const half *HB, global const half *X, global float *Y) {
+  int r = get_group_id(0), t = get_group_id(1); global const half *w = HB + r * H, *x = X + ((r < 24 ? 0 : r < 56 ? 1 : 2) * MT + t) * H; float a = 0;
+  for (int c = 0; c < H; c += 256) { half8 u = RH8(w + c), v = RH8(w + c + 128); a += sum8(F8(u) * F8(RH8(x + c))) + sum8(F8(v) * F8(RH8(x + c + 128))); } a = sub_group_reduce_add(a) * XS; if (!L) Y[t * 88 + r] = a;
+}
+// causal 4-tap convolution input at lag j: this batch, or the ring of earlier inputs. Both rounded to fp16, so that a token comes out the same to the bit
+// however tokens are grouped into batches
+#define PAST(Y_, ystep, R_, w, j) (t >= j ? F8(convert_half8(RF8(Y_ + (t - j) * (ystep)))) : pos + t >= j ? F8(RH8(R_ + ((pos + t - j) & (RR - 1)) * (w))) : (float8)0)
+// per token 64 pieces: 24 queries, 8 keys, 8 values, 24 rows of the distance bias
+SG kernel void qkv(global const float *Y, global const float *SK, global const float *FB, global const half *HB, global half *Q, global half *KR, global half *VR, global half *KC, global half *VC, global float *B, global const int *U, int full, int cap) {
+  int j = get_group_id(0), t = get_group_id(1), pos = U[1], p = pos + t, l = L; global const float *y = Y + t * ROWS;
+  if (j < 24) { float8 q = RF8(y + j * 128); float n = sub_group_reduce_add(sum8(q * q)); WH8(Q + (t * 24 + j) * 128, convert_half8(q * fmin(1.f, 22.627417f * rsqrt(n + 1e-9f)))); }
+  else if (j < 40) { int v = j >= 32, h = (j - 24) & 7, o = (v ? R_V : R_K) + h * 128; global const float *Y0 = Y + o, *tap = FB + (v ? V_CONV : K_CONV) + h * 128; global half *R = (v ? VR : KR) + h * 128; float8 x = RF8(y + o), z = x;
+    for (int k = 0; k < 4; k++) { float8 a = RF8(tap + k * 1024); if (full) a += SK[t * 88 + (v ? 56 : 24) + h * 4 + k]; z += a * PAST(Y0, ROWS, R, 1024, k); }
+    WH8(R + (p & (RR - 1)) * 1024, convert_half8(x)); z *= full ? 1 / 3.f : 0.4472135955f; float n = sub_group_reduce_add(sum8(z * z)); int c = p % cap;
+    if (v) WH8(VC + (h * cap + c) * 128, convert_half8(z * rsqrt(n / 128 + 1e-12f)));
+    else { half8 k = convert_half8(z * fmin(1.f, 22.627417f * rsqrt(n + 1e-9f))); global half *d = KC + (h * cap + (c & ~15)) * 128 + l * 16 + (c & 15); d[0] = k.s0; d[256] = k.s1; d[512] = k.s2; d[768] = k.s3; d[1024] = k.s4; d[1280] = k.s5; d[1536] = k.s6; d[1792] = k.s7; } }
+  else { int h = j - 40; float r = RF1(y + R_R + h * 16); r *= fmin(1.f, 8 * rsqrt(sub_group_reduce_add(r * r) + 1e-9f)); float rb[16];
+#define RB(k) rb[k] = sub_group_broadcast(r, k);
+    RB(0) RB(1) RB(2) RB(3) RB(4) RB(5) RB(6) RB(7) RB(8) RB(9) RB(10) RB(11) RB(12) RB(13) RB(14) RB(15)
+    for (int c = max(0, 1023 - p) & ~127; c < 1024; c += 128) { float8 a = 0; for (int k = 0; k < 16; k++) a += rb[k] * F8(RH8(HB + RP + k * 1024 + c)); WF8(B + (t * 24 + h) * 1056 + 16 + c, a); } }
+}
+// one token, one key head, its three query heads. Keys are stored [block of 16 positions][128][16], values [position][128]
+SG kernel void attn(global const half *Q, global const half *KC, global const half *VC, global const float *B, global const float *SK, global const float *Y, global half *O, global const int *U, int full, int cap, local float *S) {
+  int g = get_group_id(1) & 7, t = get_group_id(1) >> 3, s = get_sub_group_id(), ns = get_num_sub_groups(), l = L, q = U[1] + t, lo = full ? 0 : max(0, q - 1023); half8 qh[3]; for (int j = 0; j < 3; j++) qh[j] = RH8(Q + (t * 24 + g * 3 + j) * 128);
+  float8 o[3] = {0, 0, 0}; float tot[3] = {0, 0, 0}; global const half *K0 = KC + g * cap * 128, *V0 = VC + g * cap * 128;
+  for (int b = lo / 16 + s; b <= q / 16; b += ns) { int ph = b % (cap / 16) * 2048; float a[3] = {0, 0, 0};
+#define KD(c, e) { half8 k = RH8(K0 + ph + (c * 16 + e) * 16); for (int j = 0; j < 3; j++) { half z = qh[j].s##c; a[j] += convert_float(hsum8(k * (half8)(sub_group_broadcast(z, e), sub_group_broadcast(z, e + 1), sub_group_broadcast(z, e + 2), sub_group_broadcast(z, e + 3), sub_group_broadcast(z, e + 4), sub_group_broadcast(z, e + 5), sub_group_broadcast(z, e + 6), sub_group_broadcast(z, e + 7)))); } }
+#define KDD(c) KD(c, 0) KD(c, 8)
+    KDD(0) KDD(1) KDD(2) KDD(3) KDD(4) KDD(5) KDD(6) KDD(7)
+    int p = b * 16 + l, at = 1039 - q + b * 16; for (int j = 0; j < 3; j++) { float e = a[j] * 0.08838834764f + (at >= 0 ? RF1(B + (t * 24 + g * 3 + j) * 1056 + at) : 0.f); a[j] = p < lo || p > q ? 0.f : exp(e - 40); tot[j] += a[j]; }
+#define VD(i) { float8 v = F8(RH8(V0 + ph + i * 128)); for (int j = 0; j < 3; j++) o[j] += sub_group_broadcast(a[j], i) * v; }
+    VD(0) VD(1) VD(2) VD(3) VD(4) VD(5) VD(6) VD(7) VD(8) VD(9) VD(10) VD(11) VD(12) VD(13) VD(14) VD(15) }
+  for (int j = 0; j < 3; j++) { local float *d = S + s * 400 + j * 128 + l; d[0] = o[j].s0; d[16] = o[j].s1; d[32] = o[j].s2; d[48] = o[j].s3; d[64] = o[j].s4; d[80] = o[j].s5; d[96] = o[j].s6; d[112] = o[j].s7; float z = sub_group_reduce_add(tot[j]); if (!l) S[s * 400 + 384 + j] = z; }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int j = 0; j < 3; j++) { float z = exp(SK[t * 88 + g * 3 + j] - 40); for (int k = 0; k < ns; k++) z += S[k * 400 + 384 + j]; tot[j] = 1 / z; }
+  for (int c = s; c < 24; c += ns) { float v = 0; for (int k = 0; k < ns; k++) v += S[k * 400 + c * 16 + l]; int d = (g * 3 + c / 8) * 128 + (c & 7) * 16 + l; v *= tot[c / 8] / (1 + exp(-Y[t * ROWS + R_G + d])); O[t * 3072 + d] = convert_half(v); }
+}
+// attention output -> residual part, then the expert input
+SG kernel void route(global const float *HS, global const float *HN, global const float *FB, global const float *AY, global half *AR, global float *PART, global half *X, global half *XE, global float *GX, global float *GS, global const int *U, int4 blk, int4 cfg, int bound, int loop, local float *S) {
+  int t = get_group_id(1), s = get_sub_group_id(), l = L, pos = U[1], n = cfg.x, id[5] = {blk.x, blk.y, blk.z, blk.w, 0}; float a[8], b[2]; if (bound) id[n++] = cfg.y;
+  float8 x = RF8(AY + t * H + s * 128), part = x; global const float *Y0 = AY + s * 128; global half *R = AR + s * 128; for (int k = 0; k < 4; k++) part += RF8(FB + ATTN_CONV + k * H + s * 128) * PAST(Y0, H, R, H, k);
+  WH8(R + ((pos + t) & (RR - 1)) * H, convert_half8(x)); part *= 0.4472135955f; if (!bound) part += RF8(HS + ST(cfg.y)); WF8(PART + t * H + s * 128, part);
+  float8 q = RF8(FB + MLP_Q + s * 128); for (int k = 0; k < n; k++) a[k] = sum8(RF8(HN + ST(id[k])) * q); a[n] = sum8(part * q); a[n + 1] = sum8(part * part);
+  if (loop) { q = RF8(FB + MSG_Q + 3 * H + s * 128); a[n + 2] = sum8(RF8(HN + ST(cfg.z)) * q); a[n + 3] = sum8(RF8(HN + ST(cfg.w)) * q); }
+  wsum(S, a, n + 2 + 2 * loop); if (loop) { b[0] = a[n + 2]; b[1] = a[n + 3]; softmax(b, 2); } float pn = inv(a[n + 1]); a[n] *= pn; softmax(a, n + 1);
+  x = a[n] * pn * part; for (int k = 0; k < n; k++) x += a[k] * RF8(HN + ST(id[k]));
+  if (loop) { to_gate(GX, GS, 3, t, s, x, b[0] * RF8(HN + ST(cfg.z)) + b[1] * RF8(HN + ST(cfg.w)), S); return; }
+  a[0] = sum8(x * x); wsum(S, a, 1); experts_input(X, XE, t, s, x * inv(a[0]) * RF8(FB + MLP_NORM + s * 128));
+}
+SG kernel void router(global const half *HB, global const half *X, global float *RO) {
+  int r = get_group_id(0), t = get_group_id(1); global const half *w = HB + ROUTER + r * H, *x = X + t * H; float a = 0; for (int c = 0; c < H; c += 256) { half8 u = RH8(w + c), v = RH8(w + c + 128); a += sum8(F8(u) * F8(RH8(x + c))) + sum8(F8(v) * F8(RH8(x + c + 128))); }
+  a = sub_group_reduce_add(a) * XS; if (!L) RO[t * 128 + r] = a;
+}
+// the 8 experts of each token and their weights
+SG kernel void pick(global const float *RO, global const float *FB, global int *ID, global float *WT, global int *P, global const int *U) {
+  int t = get_group_id(1), l = L;
+  float8 p = RF8(RO + t * 128);
+  p = 1 / (1 + exp(-p)); float8 c = p + RF8(FB + GATE_BIAS); float w[8], z = 0; int ex[8];
+  for (int k = 0; k < 8; k++) { float m = fmax(fmax(fmax(c.s0, c.s1), fmax(c.s2, c.s3)), fmax(fmax(c.s4, c.s5), fmax(c.s6, c.s7))), m1 = sub_group_reduce_max(m); int at = 9999; float v = 0;
+#define FI(q) if (c.s##q == m1 && at == 9999) at = q * 16 + l;
+    FI(0) FI(1) FI(2) FI(3) FI(4) FI(5) FI(6) FI(7) int g = sub_group_reduce_min(at); if (g % 16 == l) switch (g / 16) {
+#define TK(q) case q: v = p.s##q; c.s##q = -1e30f; break;
+      TK(0) TK(1) TK(2) TK(3) TK(4) TK(5) TK(6) TK(7) } ex[k] = g; w[k] = sub_group_reduce_add(v); z += w[k]; }
+  if (!l) for (int k = 0; k < 8; k++) { ID[t * 8 + k] = ex[k]; WT[t * 8 + k] = w[k] * 8 / z; }
+  if (!l && U[0] == 1) { P[0] = 8; P[1] = P[2] = 0; for (int k = 0; k < 8; k++) { P[8 + 3 * k] = ex[k]; P[9 + 3 * k] = k; P[10 + 3 * k] = 1; P[400 + k] = k; } }      // one token: no need for plan()
+}
+// (token, choice) pairs grouped by expert. P: [0] experts, [1] [2] work counters, [8 + 3e] expert, first pair, pairs; [400..] the pairs
+kernel __attribute__((reqd_work_group_size(1, 1, 1))) void plan(global const int *ID, global int *P, global const int *U, local int *c) {
+  int n = U[0] * 8, u = 0, at = 0; for (int e = 0; e < 128; e++) c[e] = 0; for (int i = 0; i < n; i++) c[ID[i]]++;
+  for (int e = 0; e < 128; e++) { int k = c[e]; if (k) { P[8 + 3 * u] = e; P[9 + 3 * u] = at; P[10 + 3 * u] = k; u++; } c[e] = at; at += k; } for (int i = 0; i < n; i++) P[400 + c[ID[i]]++] = i; P[0] = u; P[1] = P[2] = 0;
+}
+inline int claim(global int *c) { int v = 0; if (!L) v = atomic_inc(c); return sub_group_broadcast(v, 0); }
+#define MADI(lo, hi, x, a) (a + convert_float(hsum8((half8)(lo, hi) * (half8)(x.s0246, x.s1357))))      /* bytes hold columns 2i (low half) and 2i+1; inputs are stored evens first */
+#define EVEN(x) (half8)(x[0].s0246, x[1].s0246)
+#define ODD(x) (half8)(x[0].s1357, x[1].s1357)
+#define UPN(N) { float a[4][N]; int pr[N]; for (int j = 0; j < N; j++) { pr[j] = P[400 + q[1] + k + j]; for (int i = 0; i < 4; i++) a[i][j] = 0; } \
+  for (int c = 0; c < 9; c++) { half8 ev[N], od[N]; for (int j = 0; j < N; j++) { global const half *z = XE + (pr[j] >> 3) * H + c * 256; half8 x[2] = {RH8(z), RH8(z + 128)}; ev[j] = EVEN(x); od[j] = ODD(x); } \
+    for (int i = 0; i < 4; i++) { uchar8 w = intel_sub_group_block_read_uc8(W + ((i & 1) + (i >> 1) * I) * 1152 + c * 128); half8 lo = convert_half8(as_char8(w << (uchar8)4)), hi = convert_half8(as_char8(w & (uchar8)0xF0)); for (int j = 0; j < N; j++) a[i][j] = MAD8(lo, ev[j], MAD8(hi, od[j], a[i][j])); } } \
+  for (int i = 0; i < 2; i++) for (int j = 0; j < N; j++) { float ga = sub_group_reduce_add(a[i][j]) * convert_float(sc[r + i]), up = sub_group_reduce_add(a[2 + i][j]) * convert_float(sc[r + i + I]); int c = r + i; \
+    if (!L) ZE[pr[j] * I + (c & ~31) + ((c & 31) >> 1) + (c & 1) * 16] = convert_half(tanh(ga * .25f) * 4 / (1 + exp(-ga)) * tanh(up * .04f) * 25 / XS); } }
+// experts, first matrix and activation: threads take the next rows until none are left
+SG kernel void up(global const uchar *EW, global const half *ES, global const half *XE, global half *ZE, global int *P) {
+  int ne = P[0]; for (;;) { int c = claim(P + 1), e = c / (I / 2), r = c % (I / 2) * 2; if (e >= ne) return; int q[3] = {P[8 + 3 * e], P[9 + 3 * e], P[10 + 3 * e]}; global const uchar *W = EW + (long)q[0] * 3981312 + r * 1152; global const half *sc = ES + q[0] * 2 * H;
+    for (int k = 0; k < q[2]; k += 4) switch (min(4, q[2] - k)) { case 1: UPN(1) break; case 2: UPN(2) break; case 3: UPN(3) break; default: UPN(4) } }
+}
+#define DOWNN(N) { float a[8][N]; int pr[N]; for (int j = 0; j < N; j++) { pr[j] = P[400 + q[1] + k + j]; for (int i = 0; i < 8; i++) a[i][j] = 0; } \
+  for (int c = 0; c < 9; c++) { half8 z[N]; for (int j = 0; j < N; j++) z[j] = RH8(ZE + pr[j] * I + c * 128); \
+    for (int i = 0; i < 8; i++) { uchar4 u = intel_sub_group_block_read_uc4(W + i * 576 + c * 64); half4 lo = convert_half4(as_char4(u << (uchar4)4)), hi = convert_half4(as_char4(u & (uchar4)0xF0)); for (int j = 0; j < N; j++) a[i][j] = MADI(lo, hi, z[j], a[i][j]); } } \
+  for (int i = 0; i < 8; i++) for (int j = 0; j < N; j++) { float v = sub_group_reduce_add(a[i][j]) * convert_float(sc[r + i]); if (!L) YE[pr[j] * H + r + i] = v; } }
+SG kernel void down(global const uchar *EW, global const half *ES, global const half *ZE, global float *YE, global int *P) {
+  int ne = P[0]; for (;;) { int c = claim(P + 2), e = c / (H / 8), r = c % (H / 8) * 8; if (e >= ne) return; int q[3] = {P[8 + 3 * e], P[9 + 3 * e], P[10 + 3 * e]}; global const uchar *W = EW + (long)q[0] * 3981312 + 2654208 + r * 576; global const half *sc = ES + q[0] * 2 * H + H;
+    for (int k = 0; k < q[2]; k += 4) switch (min(4, q[2] - k)) { case 1: DOWNN(1) break; case 2: DOWNN(2) break; case 3: DOWNN(3) break; default: DOWNN(4) } }
+}
+// weighted sum of each token's experts, short convolution, new state
+#define MIXED(u, y) float8 y = 0; for (int k = 0; k < 8; k++) y += WT[(u) * 8 + k] * RF8(YE + ((u) * 8 + k) * H + s * 128);
+SG kernel void merge(global const float *YE, global const float *WT, global const float *FB, global half *MR, global const float *PART, global float *HS, global float *HN, global const int *U, int out, local float *S) {
+  int t = get_group_id(1), s = get_sub_group_id(), pos = U[1]; global const float *tap = FB + MLP_CONV + s * 128; global half *R = MR + s * 128; MIXED(t, x) float8 y = x + x * RF8(tap);
+  for (int j = 1; j < 4; j++) { if (t >= j) { MIXED(t - j, z) y += RF8(tap + j * H) * F8(convert_half8(z)); } else if (pos + t >= j) y += RF8(tap + j * H) * F8(RH8(R + ((pos + t - j) & (RR - 1)) * H)); }
+  WH8(R + ((pos + t) & (RR - 1)) * H, convert_half8(x)); y = y * 0.4472135955f + RF8(PART + t * H + s * 128); float a[1] = {sum8(y * y)}; wsum(S, a, 1); WF8(HS + ST(out), y); WF8(HN + ST(out), y * inv(a[0]));
+}
+// what the draft model and the output layer read: three states on the way and the normalised final mix [t][4][H]
+SG kernel void finish(global const float *HS, global const float *HN, global const float *FB, global float *FE, global half *XH, int4 blk, int4 cfg, int4 tap, local float *S) {
+  int t = get_group_id(1), s = get_sub_group_id(), n = cfg.x + 1, id[5] = {blk.x, blk.y, blk.z, blk.w, 0}; id[cfg.x] = cfg.y; float a[8]; float8 q = RF8(FB + s * 128), x = 0; for (int k = 0; k < n; k++) a[k] = sum8(RF8(HN + ST(id[k])) * q); wsum(S, a, n); softmax(a, n);
+  for (int k = 0; k < n; k++) x += a[k] * RF8(HN + ST(id[k])); a[0] = sum8(x * x); wsum(S, a, 1); global float *f = FE + t * 4 * H + s * 128; WF8(f, RF8(HS + ST(tap.x))); WF8(f + H, RF8(HS + ST(tap.y))); WF8(f + 2 * H, RF8(HS + ST(tap.z))); x *= inv(a[0]) * RF8(FB + H + s * 128); WF8(f + 3 * H, x); WH8(XH + t * H + s * 128, convert_half8(x / XS));
+}

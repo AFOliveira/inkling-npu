@@ -2,14 +2,14 @@
 import os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import argparse, signal, sys, threading, time, numpy as np
 from tokenizers import Tokenizer
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import Engine, LIB
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import LIB; from gpu import open_engine
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EFFORT = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "max": 0.99}
-# how often a guess is right given the draft's confidence, and the cost of checking n tokens relative to running one (measured; the scale adapts while running)
-CALIB = (0, .5, .75, .85, .93, .97, 1.), (.03, .25, .36, .55, .70, .90, .98); COST = (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46)
+# how often a guess is right given the draft's confidence, and (each engine knows) the cost of checking n tokens relative to running one
+CALIB = (0, .5, .75, .85, .93, .97, 1.), (.03, .25, .36, .55, .70, .90, .98)
 class Chat:
     def __init__(s, engine, system="", effort="none", temp=0.7, top_p=0.95, seed=None, guess=True):
-        s.guess, s.t1, s.cs, s.count = guess, .2, 1., {}
+        s.guess, s.t1, s.cs, s.count = guess, .07 if engine.DRAFT > .3 else .2, 1., {}
         s.e, s.T, s.system, s.effort, s.temp, s.top_p, s.rng = engine, Tokenizer.from_file(ROOT + "/models/src/tokenizer.json"), system, EFFORT[effort], temp, top_p, np.random.default_rng(seed)
         s.t = {k: s.T.token_to_id(f"<|{k}|>") for k in ("message_system", "message_user", "message_model", "content_text", "content_thinking", "end_message", "content_model_end_sampling")}; assert None not in s.t.values(); s.busy = s.stop = False; s.left = 1 << 30; s.reset()
     def reset(s): s.e.reset(); s.pending, s.fresh = [], True
@@ -35,7 +35,7 @@ class Chat:
         o = {int(a): b for a, b in zip(*q)}; r = np.maximum(d[1] - np.array([o.get(int(a), 0.) for a in d[0]]), 0); return s.draw((d[0], r / r.sum())) if r.sum() > 0 else s.draw(d)
     def steps(s, last):
         """after token `last` (not yet run): yields lists of new tokens; the last one of each list has not been run yet. Guesses more when that has been paying off."""
-        e = s.e; wait = pause = 0; gain = .3; td = .17                  # gain: running average, in single steps, of what a draft saved
+        e = s.e; COST = e.COST; wait = pause = 0; gain = .3; td = e.DRAFT                  # gain: running average, in single steps, of what a draft saved
         while True:
             t0 = time.perf_counter(); g, n = [], 1; tried = bool(e.draft and s.guess and wait == 0 and e.PF - e.n > 8); wait = max(0, wait - 1)
             if tried:
@@ -52,7 +52,7 @@ class Chat:
                     if tok == s.t["content_model_end_sampling"]: break
                 else: new.append(s.draw(s.dist(y[len(g)])))
                 e.commit(len(new)); s.cs += .1 * ((time.perf_counter() - t1) / s.t1 / COST[n - 1] - s.cs)
-            if tried: gain += .2 * (len(new) - (COST[n - 1] * s.cs if n > 1 else 1) - td - gain); pause = 0 if gain > 0 else min(16, 2 * pause or 1); wait = pause      # not paying off: try less and less often
+            if tried: won = len(new) - (COST[n - 1] * s.cs if n > 1 else 1) - td; gain += .2 * (won - gain); pause = 0 if gain > 0 or won > 1 else min(32, 2 * pause or 2); wait = pause      # not paying off: try less and less often, until it clearly does once
             s.count[n] = s.count.get(n, 0) + 1; s.tries += tried; last = new[-1]; yield new
     def reply(s, user, max_new=1024):
         """yields (kind, text) with kind 'thinking' or 'text'; statistics are left in s.stats"""
@@ -74,10 +74,10 @@ class Chat:
         dt = time.time() - t1; s.stats = dict(prompt=len(ids), prefill_s=t1 - t0, new=n, tok_s=n / dt if dt else 0, ctx=s.e.n, done=done)
 def main():
     p = argparse.ArgumentParser(description=__doc__); p.add_argument("question", nargs="*"); p.add_argument("--effort", choices=EFFORT, default="none", help="how much the model thinks before answering (default none: answers directly; thinking costs about 0.2 s per token)")
-    p.add_argument("--system", default=""); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--max", type=int, default=1024, help="most new tokens per answer"); p.add_argument("--ctx", type=int, default=4096, help="context length, up to 8192"); p.add_argument("--seed", type=int); p.add_argument("--no-guess", action="store_true", help="one token at a time, without the draft model"); a = p.parse_args()
+    p.add_argument("--system", default=""); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--max", type=int, default=1024, help="most new tokens per answer"); p.add_argument("--ctx", type=int, default=4096, help="context length, up to 8192"); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone (slower)"); p.add_argument("--no-guess", action="store_true", help="one token at a time, without the draft model"); a = p.parse_args()
     if not 1025 <= a.ctx <= 8192: p.error("--ctx must be between 1025 and 8192")
     os.nice(5)
-    tty = sys.stdout.isatty(); dim, off = ("\033[2m", "\033[0m") if tty else ("", ""); c = Chat(Engine(ROOT + "/models/i4cw", a.ctx), a.system, a.effort, a.temp, a.top_p, a.seed, not a.no_guess); signal.signal(signal.SIGINT, lambda *_: setattr(c, "stop", True) if c.busy else (_ for _ in ()).throw(KeyboardInterrupt()))
+    tty = sys.stdout.isatty(); dim, off = ("\033[2m", "\033[0m") if tty else ("", ""); c = Chat(open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only), a.system, a.effort, a.temp, a.top_p, a.seed, not a.no_guess); signal.signal(signal.SIGINT, lambda *_: setattr(c, "stop", True) if c.busy else (_ for _ in ()).throw(KeyboardInterrupt()))
     def ask(q):
         c.busy = True
         try:
