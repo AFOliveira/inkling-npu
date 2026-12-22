@@ -1,17 +1,17 @@
 """Chat with Inkling 2 Mini on the NPU.  inkling "question"   |   inkling   (interactive; /reset, /quit)"""
 import os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-import argparse, signal, sys, time, numpy as np
+import argparse, signal, sys, threading, time, numpy as np
 from tokenizers import Tokenizer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import Engine, LIB
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EFFORT = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "max": 0.99}
 # how often a guess is right given the draft's confidence, and the cost of checking n tokens relative to running one (measured; the scale adapts while running)
-CALIB = (0, .5, .75, .85, .93, .97, 1.), (.03, .25, .36, .55, .70, .90, .98); COST = (1, 1.3, 1.45, 1.6, 1.85, 2., 2.15, 2.3)
+CALIB = (0, .5, .75, .85, .93, .97, 1.), (.03, .25, .36, .55, .70, .90, .98); COST = (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46)
 class Chat:
     def __init__(s, engine, system="", effort="none", temp=0.7, top_p=0.95, seed=None, guess=True):
-        s.guess, s.t1, s.cs, s.count = guess, .18, 1., {}
+        s.guess, s.t1, s.cs, s.count = guess, .2, 1., {}
         s.e, s.T, s.system, s.effort, s.temp, s.top_p, s.rng = engine, Tokenizer.from_file(ROOT + "/models/src/tokenizer.json"), system, EFFORT[effort], temp, top_p, np.random.default_rng(seed)
-        s.t = {k: s.T.token_to_id(f"<|{k}|>") for k in ("message_system", "message_user", "message_model", "content_text", "content_thinking", "end_message", "content_model_end_sampling")}; assert None not in s.t.values(); s.busy = s.stop = False; s.reset()
+        s.t = {k: s.T.token_to_id(f"<|{k}|>") for k in ("message_system", "message_user", "message_model", "content_text", "content_thinking", "end_message", "content_model_end_sampling")}; assert None not in s.t.values(); s.busy = s.stop = False; s.left = 1 << 30; s.reset()
     def reset(s): s.e.reset(); s.pending, s.fresh = [], True
     def text(s, x):                                                # typed text is never read as control tokens
         s.T.encode_special_tokens = True; ids = s.T.encode(x, add_special_tokens=False).ids; s.T.encode_special_tokens = False; return ids
@@ -35,13 +35,13 @@ class Chat:
         o = {int(a): b for a, b in zip(*q)}; r = np.maximum(d[1] - np.array([o.get(int(a), 0.) for a in d[0]]), 0); return s.draw((d[0], r / r.sum())) if r.sum() > 0 else s.draw(d)
     def steps(s, last):
         """after token `last` (not yet run): yields lists of new tokens; the last one of each list has not been run yet. Guesses more when that has been paying off."""
-        e = s.e; miss = wait = 0
+        e = s.e; wait = pause = 0; gain = .3; td = .17                  # gain: running average, in single steps, of what a draft saved
         while True:
-            t0 = time.perf_counter(); g, n = [], 1; room = e.PF - e.n
-            if e.draft and s.guess and wait == 0 and room > 8:
+            t0 = time.perf_counter(); g, n = [], 1; tried = bool(e.draft and s.guess and wait == 0 and e.PF - e.n > 8); wait = max(0, wait - 1)
+            if tried:
                 P = []; g, c = e.draft.guess(last, s.pick, lambda c: (P.append((P[-1] if P else 1) * np.interp(c[-1], *CALIB)), P[-1] < .2)[1]); td = (time.perf_counter() - t0) / s.t1
-                n = max(range(1, len(P) + 2), key=lambda n: (1 + sum(P[:n - 1])) / (COST[n - 1] * s.cs + td)); g = g[:n - 1]
-            wait = max(0, wait - 1); t1 = time.perf_counter()
+                n = max(range(1, min(len(P) + 1, s.left) + 1), key=lambda n: (1 + sum(P[:n - 1])) / (COST[n - 1] * s.cs + td)); g = g[:n - 1]
+            t1 = time.perf_counter()
             if n == 1: new = [s.draw(s.dist(e.forward([last], raw=True)))]; s.t1 += .1 * (time.perf_counter() - t1 - s.t1)
             else:
                 y = e.check([last] + [t for t, _ in g]); new = []
@@ -52,13 +52,13 @@ class Chat:
                     if tok == s.t["content_model_end_sampling"]: break
                 else: new.append(s.draw(s.dist(y[len(g)])))
                 e.commit(len(new)); s.cs += .1 * ((time.perf_counter() - t1) / s.t1 / COST[n - 1] - s.cs)
-            if g or n == 1 and wait == 0: miss = 0 if len(new) > 1 else miss + 1; wait = 0 if miss < 3 else min(miss - 1, 6)
-            s.count[n] = s.count.get(n, 0) + 1; last = new[-1]; yield new
+            if tried: gain += .2 * (len(new) - (COST[n - 1] * s.cs if n > 1 else 1) - td - gain); pause = 0 if gain > 0 else min(16, 2 * pause or 1); wait = pause      # not paying off: try less and less often
+            s.count[n] = s.count.get(n, 0) + 1; s.tries += tried; last = new[-1]; yield new
     def reply(s, user, max_new=1024):
         """yields (kind, text) with kind 'thinking' or 'text'; statistics are left in s.stats"""
         ids = s.pending + s.prompt(user); s.fresh = False; s.pending = []; room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
         if len(ids) + 8 > room: raise RuntimeError(f"context full ({s.e.n} of {s.e.PF + 1} tokens used): /reset to start over")
-        t0 = time.time(); first = s.draw(s.dist(s.e.prefill(ids, raw=True))); t1 = time.time(); kind, buf, shown, n, done = "text", [], "", 0, False; limit = min(max_new, room - len(ids) - 1); more = s.steps(first); new = [first]; s.count = {}; s.stop = False
+        t0 = time.time(); first = s.draw(s.dist(s.e.prefill(ids, raw=True))); t1 = time.time(); kind, buf, shown, n, done = "text", [], "", 0, False; limit = min(max_new, room - len(ids) - 1); more = s.steps(first); new = [first]; s.count, s.tries = {}, 0; s.stop = False
         while True:
             for tok in new:
                 n += 1
@@ -69,7 +69,7 @@ class Chat:
                     buf.append(tok); full = s.T.decode(buf)
                     if not full.endswith("\ufffd"): yield kind, full[len(shown):]; shown = full
             if done or n >= limit or s.stop: break
-            new = next(more)
+            s.left = limit - n; new = next(more)
         s.pending = [new[-1]] + ([] if done else [s.t["end_message"], END])          # the newest token has not been run yet; an answer cut short is closed for the next question
         dt = time.time() - t1; s.stats = dict(prompt=len(ids), prefill_s=t1 - t0, new=n, tok_s=n / dt if dt else 0, ctx=s.e.n, done=done)
 def main():
@@ -87,10 +87,11 @@ def main():
         finally: c.busy = False
         st = c.stats; print("" if st["done"] else "\n[stopped]" if c.stop else "\n[stopped at the token limit, raise it with --max]", end="", file=sys.stderr); print(f"[{st['prompt']} prompt tokens in {st['prefill_s']:.1f}s, {st['new']} new at {st['tok_s']:.1f} tok/s, context {st['ctx']}/{a.ctx}]", file=sys.stderr)
     if a.question: return ask(" ".join(a.question))
+    warm = threading.Thread(target=c.e.warm); warm.start()          # while the first question is being typed
     while True:
         try: q = input("\n> ").strip()
         except (EOFError, KeyboardInterrupt): print(); return
         if q in ("/quit", "/exit"): return
-        if q == "/reset": c.reset(); continue
-        if q: ask(q)
+        if q == "/reset": warm.join(); c.reset(); continue
+        if q: warm.join(); ask(q)
 if __name__ == "__main__": main()

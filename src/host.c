@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
 #define H 2304
 typedef struct {
   int64_t nb, full, loop, bound;                                   // blocks in the bank before this visit
@@ -105,13 +108,22 @@ static void up64(const uint16_t *W, float (*Z)[64], int n, float (*Y)[H]) {
     for (int j = 0; j < m; j++) { _mm256_storeu_ps(Y[t + j] + c, a[j]); _mm256_storeu_ps(Y[t + j] + c + 8, b[j]); } }
 }
 static float PM[4][8][H], PZ[4][8][64]; static const Visit *PV[4];                          // prepared messages, their half of the projection, and for which visit
-void prep_reset(void) { PV[0] = PV[1] = PV[2] = PV[3] = 0; }
+void prep_wait(void);
+void prep_reset(void) { prep_wait(); PV[0] = PV[1] = PV[2] = PV[3] = 0; }
 static void fetch(const void *p, long n) { for (long i = 0; i < n; i += 64) _mm_prefetch((const char *)p + i, _MM_HINT_T1); }
 void prep(const Visit *v, int i0, int i1, int n) {                                          // gates i0..i1-1 of a coming visit
   if (i1 == 4) fetch(v->router, 128L * H * 2); if (!v->loop) return;
   for (int i = i0; i < i1; i++) { float c[8][H]; const uint16_t *d = v->down + i * 64L * 2 * H;
     for (long t = 0; t < n; t++) { const float *b[2] = {v->bank[0] + t * H, v->bank[1] + t * H}; mix(b, 2, v->msg_q + i * H, PM[i][t]); normalize(PM[i][t], c[t]); }
     memset(PZ[i], 0, sizeof PZ[i]); mul16(d + H, 64, H, 2 * H, c[0], n, PZ[i][0], 64); for (int r = 0; r < 64; r++) fetch(d + r * 2L * H, H * 2); fetch(v->fg + i * 2L * H * 64, 2L * H * 64 * 2); PV[i] = v; }
+}
+// prep() on a helper thread, so that the caller can block in the NPU call meanwhile (OpenVINO's own asynchronous calls cost 0.2 ms more each)
+static struct { const Visit *v; int i0, i1, n; } job; static sem_t go; static volatile int pending, started;
+static void *helper(void *_) { for (;;) { while (sem_wait(&go)); prep(job.v, job.i0, job.i1, job.n); __atomic_store_n(&pending, 0, __ATOMIC_RELEASE); } return _; }
+void prep_wait(void) { for (int i = 0; __atomic_load_n(&pending, __ATOMIC_ACQUIRE); i++) if (i < 2000) _mm_pause(); else sched_yield(); }
+void prep_start(const Visit *v, int i0, int i1, int n) {
+  if (!started) { pthread_t t; sem_init(&go, 0, 0); pthread_create(&t, 0, helper, 0); pthread_detach(t); started = 1; }
+  prep_wait(); job.v = v; job.i0 = i0; job.i1 = i1; job.n = n; __atomic_store_n(&pending, 1, __ATOMIC_RELEASE); sem_post(&go);
 }
 static void gates(const Visit *v, int i, float (*h)[H], int n, int t0) {                    // gate() for tokens t0..t0+n-1
   float c[8][H], z[8][64], f[8][H], g[8][H]; if (PV[i] != v) prep(v, i, i + 1, t0 + n);
@@ -120,6 +132,7 @@ static void gates(const Visit *v, int i, float (*h)[H], int n, int t0) {        
   for (int t = 0; t < n; t++) { const float *m = PM[i][t0 + t]; for (int j = 0; j < H; j++) h[t][j] = (1 - tanhf(f[t][j])) * h[t][j] + tanhf(g[t][j]) * m[j]; } PV[i] = 0;
 }
 void pre_attn_few(const Visit *v, int n) {
+  prep_wait();
   if (n > 8) { _Pragma("omp parallel for schedule(static) num_threads(4)") for (int t = 0; t < n; t++) pre_attn(v, t, t + 1); return; } if (!v->loop) { pre_attn(v, 0, n); return; }
   uint16_t *o[3] = {v->xq, v->xk, v->xv}; float x0[8][H], x[8][H];
   for (int i = 0; i < 3; i++) {
@@ -127,6 +140,7 @@ void pre_attn_few(const Visit *v, int n) {
     memcpy(x, x0, n * sizeof x[0]); gates(v, i, x, n, 0); for (long t = 0; t < n; t++) normed(x[t], v->in_norm + (v->full ? i * H : 0), o[i] + t * H); }
 }
 void route_few(const Visit *v, int n, int32_t *ids, float *ws) {
+  prep_wait();
   if (n > 8) { _Pragma("omp parallel for schedule(static) num_threads(4)") for (int t = 0; t < n; t++) route(v, t, t + 1, ids, ws); return; }
   float x[8][H], y[8][H], pr[8][128];
   for (long t = 0; t < n; t++) { const float *st[6]; int c = 0; float pn[H]; for (int i = 0; i < v->nb; i++) st[c++] = v->blk[i] + t * H; if (v->bound) st[c++] = v->hn + t * H; normalize(v->part + t * H, pn); st[c++] = pn; mix(st, c, v->mlp_q, x[t]); }
@@ -144,7 +158,7 @@ int plan(const int32_t *ids, const float *ws, int n, int32_t *ex, float *g) {
 void put_gates(const float *g, int k, int K, int T, uint16_t *dst) { for (int i = 0; i < K; i++) for (int t = 0; t < T; t++) dst[i * T + t] = i < k ? _cvtss_sh(g[i * 8 + t], 0) : 0; }
 void sum16(uint16_t *y, const uint16_t *x, long n) { for (long i = 0; i < n; i += 8) _mm_storeu_si128((void *)(y + i), _mm256_cvtps_ph(_mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((void *)(y + i))), _mm256_cvtph_ps(_mm_loadu_si128((void *)(x + i)))), 0)); }
 // scale factors of the chosen experts into the fixed buffer of a request: [k, 2, H]
-void put_scales(const uint16_t *all, const int32_t *ex, int k, uint16_t *dst) { for (int i = 0; i < k; i++) memcpy(dst + i * 2L * H, all + ex[i] * 2L * H, H * 4); }
+void put_scales(const uint16_t *all, const int32_t *ex, int k, uint16_t *dst) { for (int i = 0; i < k; i++) if (ex[i] >= 0) memcpy(dst + i * 2L * H, all + ex[i] * 2L * H, H * 4); }
 // ---- draft head and sampling
 // k largest of x[0..n), sorted; x is fp16 or fp32
 static void top(const uint16_t *h, const float *f, long n, long off, int k, int32_t *id, float *val) {

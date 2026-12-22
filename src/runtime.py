@@ -4,13 +4,13 @@ import ctypes, json, sys, time, numpy as np, openvino as ov
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import graphs as G
 os.environ.setdefault("GOMP_SPINCOUNT", "20000")                             # helper threads go to sleep soon after each short burst
 from concurrent.futures import ThreadPoolExecutor
-H, f16, NV, CHUNK, M = 2304, np.float16, 200058, 128, 16; FEW = (4, 8); KS = (8, 12, 16, 20, 24)   # token batches with a late commit; experts per call
-SLOTS = [(f"U{i}", f"D{i}") for i in range(24)]; NEG16 = ctypes.c_uint16(int(np.array(-1e4, f16).view(np.uint16)))
+H, f16, NV, CHUNK, M = 2304, np.float16, 200058, 128, 16; FEW = (4, 8); KS = (8, 12, 16, 20, 24, 28, 32, 40)   # token batches with a late commit; experts per call
+SLOTS = [(f"U{i}", f"D{i}") for i in range(40)]; NEG16 = ctypes.c_uint16(int(np.array(-1e4, f16).view(np.uint16)))
 LIB = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "libhost.so")); PTR = ctypes.c_void_p; L = ctypes.c_long; ptr = lambda a: a.ctypes.data
 class Visit(ctypes.Structure):
     _fields_ = [(n, ctypes.c_int64) for n in ("nb", "full", "loop", "bound")] + [(n, PTR) for n in "in_norm attn_q mlp_q mlp_norm msg_q attn_conv mlp_conv bias router down forget gain h hn".split()] + [("blk", PTR * 4), ("bank", PTR * 2)] + [(n, PTR) for n in "part a_st m_st out outn xq xk xv ar x m fg".split()]
 for fn, at in dict(normalize=[PTR] * 2, pre_attn=[PTR, ctypes.c_int, ctypes.c_int], attn_conv=[PTR, ctypes.c_int, ctypes.c_int], mlp_conv=[PTR, ctypes.c_int, ctypes.c_int], route=[PTR, ctypes.c_int, ctypes.c_int, PTR, PTR], kv_put=[PTR, PTR, L, L, L],
-                   fill_bias=[PTR, PTR, L, L, L], fill_mask=[PTR, L, L, L, L, ctypes.c_uint16], gather=[PTR, PTR, L, PTR], scatter=[PTR, PTR, PTR, L, PTR], to_half=[PTR, PTR, L], pre_attn_few=[PTR, ctypes.c_int], route_few=[PTR, ctypes.c_int, PTR, PTR], prep=[PTR] + [ctypes.c_int] * 3, prep_reset=[],
+                   fill_bias=[PTR, PTR, L, L, L], fill_mask=[PTR, L, L, L, L, ctypes.c_uint16], gather=[PTR, PTR, L, PTR], scatter=[PTR, PTR, PTR, L, PTR], to_half=[PTR, PTR, L], pre_attn_few=[PTR, ctypes.c_int], route_few=[PTR, ctypes.c_int, PTR, PTR], prep_start=[PTR] + [ctypes.c_int] * 3, prep_reset=[],
                    put_gates=[PTR, ctypes.c_int, ctypes.c_int, ctypes.c_int, PTR], sum16=[PTR, PTR, L], put_scales=[PTR, PTR, ctypes.c_int, PTR], top16=[PTR, L, ctypes.c_int, PTR, PTR], draft_step=[PTR] * 6 + [L, ctypes.c_int, PTR, PTR]).items(): getattr(LIB, fn).argtypes = at; getattr(LIB, fn).restype = None
 LIB.plan.argtypes, LIB.plan.restype = [PTR, PTR, ctypes.c_int, PTR, PTR], ctypes.c_int
 LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
@@ -74,9 +74,8 @@ class Engine:
         if T in FEW:
             S["K"] = {}
             for K in KS:
-                c = s.compile(G.experts_multi(T, K)); S["K"][K] = []
-                for _ in range(2):
-                    r = c.create_infer_request(); gb = A(K, T); g = [ov.Tensor(gb.data[i].reshape(T, 1), shared_memory=True) for i in range(K)]; m = A(T, H); r.set_tensor("x", io["x"]); r.set_tensor("m", m); [r.set_tensor(f"g{i}", t) for i, t in enumerate(g)]; S["K"][K].append((r, ptr(gb.data), ptr(m.data), s.scale_buf(r, K), (g, gb, m)))
+                c = s.compile(G.experts_multi(T, K))
+                r = c.create_infer_request(); gb = A(K, T); g = [ov.Tensor(gb.data[i].reshape(T, 1), shared_memory=True) for i in range(K)]; m = A(T, H); r.set_tensor("x", io["x"]); r.set_tensor("m", m); [r.set_tensor(f"g{i}", t) for i, t in enumerate(g)]; S["K"][K] = (r, ptr(gb.data), ptr(m.data), s.scale_buf(r, K), (g, gb, m))
         for v, l in enumerate(LAYERS):
             f, bound, loop = l % 6 == 5, l % 6 == 0, 18 <= v < 42; src = hid[v]
             if v == 6: pre = (hid[6], list(blocks))
@@ -98,7 +97,7 @@ class Engine:
                 reqs[P] = r
             D = dict(l=l, f=f, src=src[0], V=ctypes.byref(V), keep=V, reqs=reqs, st=(st["k"].data, st["v"].data), o={k: t.data for k, t in per[v].items()}); S["v"].append(D)
             if T == 1:
-                x = D["x"] = s.x1.create_infer_request(); s.buf1 = getattr(s, "buf1", None) or s.alloc((8, 2, H)); [x.set_tensor(f"{n}{i}.s", ov.Tensor(s.buf1.data[i, j].reshape(H, 1), shared_memory=True)) for i in range(8) for j, n in enumerate("UD")]; D["g"] = [A(1, 1) for _ in range(8)]; D["gn"] = [g.data for g in D["g"]]; x.set_tensor("x", io["x"]); x.set_tensor("m", io["m"])
+                x = D["x"] = s.x1.create_infer_request(); D["buf"] = s.scale_buf(x, 8); D["at"] = [-1 - i for i in range(8)]; D["g"] = [A(1, 1) for _ in range(8)]; D["gn"] = [g.data for g in D["g"]]; x.set_tensor("x", io["x"]); x.set_tensor("m", io["m"])
                 for i in range(8): x.set_tensor(f"g{i}", D["g"][i])
             if bound: blocks.append(src)
         S["blocks"] = blocks; s.keep.append((io, part, per)); return S
@@ -106,6 +105,11 @@ class Engine:
         s.n, s.level = 0, 0; s.am[:] = 0
         for st in s.st: st["k"].data[:] = 0; st["v"].data[:] = 0
         if s.draft: s.draft.reset()
+    def warm(s):
+        """the first use of every NPU request is slow (0.5 s per batch size in total): get it over with"""
+        s.run([0]); s.check([0] * 4); s.check([0] * 8)
+        if s.draft: s.commit(1); s.draft.guess(0, lambda i, v: (int(i[0]), None), lambda c: False)
+        s.reset()
     def windows(s, pos, T):
         """cache sizes (sliding, global) for the next T tokens. They only grow until reset(), and growing copies the caches over: a chunk is stored in one size only."""
         W = ((s.P0, s.P0), (s.PS, s.PS), (s.PS, s.PF)); lv = max(s.level, next(i for i, (_, P) in enumerate(W) if pos + T <= P or i == 2)); old, new = W[s.level], W[lv]
@@ -141,17 +145,24 @@ class Engine:
             u[0].start_async(); fly.append((u, ts))
         while fly: finish()
         LIB.to_half(ptr(acc), ptr(S["io"]["m"]), n * H); s.time["calls"] = s.time.get("calls", 0) + -(-len(tasks) // 8)
-    def experts_few(s, S, D, n, ahead):
-        """a few tokens: every distinct expert runs once on all of them. A small first call starts early; the next is bound while it runs"""
-        T, ex, g = S["T"], s.ex, ptr(s.gw); u = LIB.plan(ptr(S["ids"]), ptr(S["ws"]), n, ptr(ex), g); out = ptr(D["o"]["m"]); a = 0; fly = []; first = True
-        while a < u or fly:
-            if a < u and len(fly) < 2:
-                p = min(u - a, 24) if a or u <= 12 else max(8, u - 24) if u <= 32 else 24; K = next(k for k in KS if k >= p); r, gb, m, buf, _ = S["K"][K][len(fly) if not fly or fly[0][2] == 0 else 0]
-                s.bind(r, buf, D["l"], ex[a:a + p]); LIB.put_gates(g + a * 32, p, K, T, gb); r.start_async(); fly.append((r, m, 0 if not fly or fly[0][2] else 1)); a += p; continue
-            if a >= u and ahead: LIB.prep(ahead, 0, 3, n); ahead = None       # everything is submitted: prepare the next visit's gates meanwhile
-            r, m, _ = fly.pop(0); r.wait()
-            if first: ctypes.memmove(out, m, n * H * 2); first = False
-            else: LIB.sum16(out, m, n * H)
+    def bind_one(s, D, ex, ws):
+        """one token: experts still in place from the previous token of this visit keep their slot"""
+        at = D["at"]; free = [i for i, e in enumerate(at) if e not in ex]; new = np.full(8, -1, np.int32); E, st = s.et[D["l"]], D["x"].set_tensor; g = D["gn"]
+        for e, w in zip(ex, ws):
+            if e in at: i = at.index(e)
+            else: i = free.pop(); new[i] = e; at[i] = e; a, b = E[e]; st(SLOTS[i][0], a); st(SLOTS[i][1], b)
+            g[i][0, 0] = w
+        LIB.put_scales(s.scales_at[D["l"]], ptr(new), 8, D["buf"])
+    def bind_few(s, S, D, n):
+        """a few tokens: every distinct expert runs once on all of them, in one call up to 40 experts. Returns the call"""
+        T, ex, g = S["T"], s.ex, ptr(s.gw); u = LIB.plan(ptr(S["ids"]), ptr(S["ws"]), n, ptr(ex), g); out = ptr(D["o"]["m"])
+        def one(a, p):
+            K = next(k for k in KS if k >= p); r, gb, m, buf, _ = S["K"][K]; s.bind(r, buf, D["l"], ex[a:a + p]); LIB.put_gates(g + a * 32, p, K, T, gb); return r, m
+        r, m = one(0, min(u, 40))
+        def run():
+            r.infer(); ctypes.memmove(out, m, n * H * 2)
+            if u > 40: r2, m2 = one(40, u - 40); r2.infer(); LIB.sum16(out, m2, n * H)
+        return run
     def forward(s, toks, want_logits=True, raw=False):
         """append tokens (1, or up to CHUNK) and return the logits of the last one (raw: fp16, before the soft cap)"""
         s.run(toks); s.commit(len(toks))
@@ -170,19 +181,19 @@ class Engine:
         for v, D in enumerate(S["v"]):
             V, o = D["V"], D["o"]
             if v in TAPS: S["feat"][:n, TAPS[v]] = D["src"][:n]
-            LIB.pre_attn_few(V, n); r = D["reqs"][win[D["f"]]]; t1 = pc(); r.start_async()
-            if n <= 8: LIB.prep(V, 3, 4, n)                                  # while the NPU works: the message half of this visit's routing gate
-            r.wait(); t2 = pc(); LIB.attn_conv(V, T, n); LIB.route_few(V, n, ids, ws); ahead = S["v"][v + 1]["V"] if n <= 8 and 17 < v < 41 and v != 29 else None      # visits 18 and 30 start a pass: their messages are not ready yet
+            LIB.pre_attn_few(V, n); t1 = pc()
+            if n <= 8: LIB.prep_start(V, 3, 4, n)                            # while the NPU works: the message half of this visit's routing gate
+            D["reqs"][win[D["f"]]].infer(); t2 = pc(); LIB.attn_conv(V, T, n); LIB.route_few(V, n, ids, ws)
             if not few: s.keep_kv(v, D, win[D["f"]], pos, n)
             if T == 1:
                 if s.trace is not None: s.trace.append(S["ids"][0].copy())
-                for g, w in zip(D["gn"], S["ws"][0]): g[0, 0] = w
-                s.bind(D["x"], ptr(s.buf1.data), D["l"], S["ids"][0])
-                t3 = pc(); D["x"].start_async()
-                if ahead: LIB.prep(ahead, 0, 3, 1)
-                D["x"].wait()
-            elif few: t3 = pc(); s.experts_few(S, D, n, ahead)
-            else: t3 = pc(); s.experts_chunk(S, D["l"], n)
+                s.bind_one(D, S["ids"][0].tolist(), S["ws"][0].tolist())
+            elif few: call = s.bind_few(S, D, n)
+            t3 = pc()
+            if n <= 8 and 17 < v < 41 and v != 29: LIB.prep_start(S["v"][v + 1]["V"], 0, 3, n)      # the next visit's gates; visits 18 and 30 start a pass, their messages are not ready yet
+            if T == 1: D["x"].infer()
+            elif few: call()
+            else: s.experts_chunk(S, D["l"], n)
             t4 = pc(); LIB.mlp_conv(V, T, n); t5 = pc(); tm["host"] += (t1 - t) + (t3 - t2) + (t5 - t4); tm["attn"] += t2 - t1; tm["experts"] += t4 - t3; t = t5
         tm["steps"] += 1; st = np.stack([b[1][:n] for b in S["blocks"]] + [S["hid"][48][1][:n]], 1); a = st @ s.oq[0] / 48; a = np.exp(a - a.max(1, keepdims=True)); a /= a.sum(1, keepdims=True); y = np.einsum("tb,tbh->th", a, st, optimize=True)
         S["feat"][:n, 3] = y / np.sqrt((y * y).mean(1, keepdims=True) + 1e-6) * s.on.ravel(); s.feat = S["feat"][:n]; tm["host"] += pc() - t

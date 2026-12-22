@@ -1,4 +1,5 @@
 import sys, time, numpy as np; sys.path.insert(0, "src"); from runtime import Engine
+import os; os.environ["OPENBLAS_NUM_THREADS"] = "1"
 tr = np.load("cache/trace.npz"); ids, ref = tr["ids"].tolist(), tr["logits"]; e = Engine("models/i4cw"); ls = lambda x: x - np.logaddexp.reduce(x.astype(np.float64))
 def cmp(name, lg, i): q, p = ls(lg), ls(ref[i]); print(f"{name:34} pos {i:3} KL {(np.exp(p)*(p-q)).sum():.5f} top1 {'same' if q.argmax()==p.argmax() else 'DIFF'}", flush=True)
 for n in (128, 90, 13):
