@@ -1,4 +1,4 @@
-"""Chat with Inkling 2 Mini on the NPU.  inkling "question"   |   inkling   (interactive; /reset, /quit)"""
+"""Chat with Inkling 2 Mini on this laptop's GPU and NPU.  inkling "question"   |   inkling   (interactive; /reset, /quit)"""
 import os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import argparse, signal, sys, threading, time, numpy as np
 from tokenizers import Tokenizer
@@ -73,7 +73,7 @@ class Chat:
         s.pending = [new[-1]] + ([] if done else [s.t["end_message"], END])          # the newest token has not been run yet; an answer cut short is closed for the next question
         dt = time.time() - t1; s.stats = dict(prompt=len(ids), prefill_s=t1 - t0, new=n, tok_s=n / dt if dt else 0, ctx=s.e.n, done=done)
 def main():
-    p = argparse.ArgumentParser(description=__doc__); p.add_argument("question", nargs="*"); p.add_argument("--effort", choices=EFFORT, default="none", help="how much the model thinks before answering (default none: answers directly; thinking costs about 0.2 s per token)")
+    p = argparse.ArgumentParser(description=__doc__); p.add_argument("question", nargs="*"); p.add_argument("--effort", choices=EFFORT, default="none", help="how much the model thinks before answering (default none: answers directly; thinking costs about 0.05 s per token)")
     p.add_argument("--system", default=""); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--max", type=int, default=1024, help="most new tokens per answer"); p.add_argument("--ctx", type=int, default=4096, help="context length, up to 8192"); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone (slower)"); p.add_argument("--no-guess", action="store_true", help="one token at a time, without the draft model"); a = p.parse_args()
     if not 1025 <= a.ctx <= 8192: p.error("--ctx must be between 1025 and 8192")
     os.nice(5)

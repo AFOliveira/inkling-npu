@@ -1,0 +1,4 @@
+import os; os.environ["OPENBLAS_NUM_THREADS"] = "1"
+import sys; sys.path.insert(0, "src"); import chat; from gpu import open_engine
+c = chat.Chat(open_engine("models/i4cw", int(sys.argv[1]), verbose=False), temp=0); c.e.warm(); txt = open("cache/long.txt").read(); ids = c.text(txt); body = c.T.decode((ids * 3)[:int(sys.argv[2])])
+q = f"Remember this: the key to the boathouse is under the blue flowerpot.\n\nHere is a long document:\n{body}\n\nEnd of the document. Where is the key to the boathouse? Answer in one sentence."; a = "".join(x for _, x in c.reply(q, 40)); print(repr(a), {k: round(v, 1) if isinstance(v, float) else v for k, v in c.stats.items()}); a = "".join(x for _, x in c.reply("Write a Python function that reverses a string.", 60)); print(repr(a[:90]), f"{c.stats['tok_s']:.1f} tok/s at {c.stats['ctx']} tokens of context")
