@@ -6,3 +6,6 @@ __pycache__/
 .venv-ref/
 src/*.so
 driver/
+exp/pmu/deb/
+exp/pmu/root/
+exp/pmu/out/

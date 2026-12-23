@@ -203,6 +203,10 @@ class Engine:
     def keep_kv(s, v, D, P, pos, k):
         o, (K, Vc) = D["o"], s.kv[v][P]; LIB.kv_put(ptr(K.data), ptr(o["k_new"]), P, pos, k); LIB.kv_put(ptr(Vc.data), ptr(o["v_new"]), P, pos, k)
         for st, raw in zip(D["st"], ("k_raw", "v_raw")): st[:] = np.concatenate([st, o[raw][:k]])[-3:]
+    def mark(s): pass
+    def reach(s, p): return s.n if p >= s.n else 0                          # this engine only goes on or starts over
+    def rewind(s, p):
+        if p != s.n: s.reset()
     def commit(s, k):
         """keep the first k tokens of the last run()"""
         S, n, win = s.now; pos = s.n; t = time.perf_counter()
@@ -243,11 +247,26 @@ class Draft:
         if d.job: d.job.result(); d.job = None
     def add(d, feat, pos):
         """states of newly kept tokens; long stretches go to the draft's cache right away"""
-        if d.ahead is not None: d.join(); k = len(feat); d.ctx = d.actx[k - 1]; d.n += k; d.junk = len(d.ahead) - k; d.ahead = None; return
+        if d.ahead is not None: d.join(); k = len(feat); d.ctx = d.actx[k - 1]; d.n += k; d.junk = max(d.junk, len(d.ahead)) - k; d.ahead = None; return
         d.new.append(feat.copy())
         while sum(map(len, d.new)) > d.C: d.absorb(CHUNK)
     def absorb(d, C):
-        f = np.concatenate(d.new); m = min(C, len(f)); d.new = [f[m:]] if len(f) > m else []; d.ctx = d.context(C, f[:m])[-1]; d.n += m; d.junk = 0
+        f = np.concatenate(d.new); m = min(C, len(f)); d.new = [f[m:]] if len(f) > m else []; d.ctx = d.context(C, f[:m])[-1]; d.n += m; d.junk = max(0, d.junk - m)
+    def flush(d):
+        d.join()
+        while d.new: d.absorb(CHUNK if sum(map(len, d.new)) > d.C else d.C)
+    def rewind(d, p, ctx):
+        """forget everything after p tokens; what it wrote over is masked (that can only make guesses worse, not answers)"""
+        d.flush(); d.ahead = None; d.junk = min(d.P, max(0, d.n - p) + d.junk); d.n = p
+        if ctx is not None: d.ctx = ctx
+    def save(d, f, p, ctx):
+        d.flush(); np.array([d.n - p + d.junk], np.int64).tofile(f); np.asarray(ctx, np.float32).tofile(f)
+        for K, V in d.kv: f.write(K.data.tobytes()); f.write(V.data.tobytes())
+    def restore(d, f, p):
+        junk = int(np.frombuffer(f.read(8), np.int64)[0]); ctx = np.frombuffer(f.read(4 * H), np.float32).copy()
+        for a in d.kv:
+            for t in a: t.data[:] = np.frombuffer(f.read(t.byte_size), t.data.dtype).reshape(t.data.shape)
+        d.n, d.junk = p, min(d.P, max(0, junk)); return ctx
     def start(d, feat):
         """context of tokens that may still be dropped, on another thread while the main model's output layer runs; add() then keeps the first k"""
         d.join(); d.ahead = None

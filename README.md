@@ -6,6 +6,7 @@ draft model that guesses ahead runs on the NPU, and the CPU only samples. `--npu
     ./inkling "question"          one answer
     ./inkling                     chat (/reset, /quit); follow-ups only process the new message
     ./inkling --help              --effort, --system, --temp, --max, --ctx (up to 8192), --no-guess, --npu-only
+    ./inkling serve               OpenAI-style API on http://127.0.0.1:8411/v1, for pi and OpenCode
 
 ## Results
 Same prompts, greedy, 80 tokens each, versions alternated on 2026-12-22 with other programs open (`exp/g15_versions.py`). NPU only: mean of 2 runs. GPU + NPU: mean of 3. Each
@@ -33,6 +34,21 @@ includes battery and plugged-in runs; for the new version the difference between
 - **Against the original weights** (measured on the first NPU version, same weights): 95.2% same top token, KL 0.019, NLL 1.167 vs 1.173 on 250 mixed tokens. No standard benchmark has been run.
 - **Recall:** finds a fact at the start of 3,952 tokens of prose. It misses one at 146 tokens when the fact looks out of place in a technical text and thinking is off (`--effort low` finds it).
   That comes from the compressed weights: the original ones favour the right answer 58% to 26%, ours the wrong one 67% to 17%, on GPU and NPU alike (`exp/g20_prompt.py`, `exp/g21_official.py`).
+
+## Inside pi and OpenCode (`src/serve.py`)
+    inkling serve
+    pi --model inkling-2-mini               provider entry in ~/.pi/agent/models.json
+    opencode -m inkling/inkling-2-mini      provider entry in ~/.config/opencode/opencode.jsonc
+
+- The model loads with the first request (about 8 s) and leaves memory after 15 minutes without one (`--idle`). Context 32,768 tokens (`--ctx`, 32 KB of memory per token).
+- Agents send long instructions: pi about 7,000 tokens here (most of it the list of skills), OpenCode about 12,000. The first time they take 80 and 150 s to read. After that they
+  come from `cache/sessions` (0.3-0.6 GB each, at most 4 files or 3 GB), also after a restart, and a turn only reads what is new. The last 320 tokens of the instructions are always
+  read again, because agents put the date and the folder there.
+- Thinking: what the client asks for, else `low` with tools and none without. With tools and no thinking the model kept trying things out through tool calls and had not applied its fix after 18 of them, when I stopped it.
+- Tried on one small bug in both (find it, fix it, run the test): solved, 4 model turns each, 25-35 tok/s. Harder work has not been tried.
+- Only programs on this computer can connect; requests from web pages are refused. Text only.
+- `src/check_serve.py`: same answers whether a conversation was in the caches, on disk, changed by the client, interrupted or read from scratch. `src/check_rewind.py`: the same for the
+  engine, to the bit. Conversations are rendered exactly like the checkpoint's chat template (6 combinations of tools and thinking compared).
 
 ## How the GPU version works (`src/gpu.cl`, `src/gpu.c`, `src/gpu.py`)
 - The GPU can address all weights at once, so it also picks the experts itself. A whole batch is queued in one go and nothing returns to the CPU between layers.
@@ -73,7 +89,7 @@ Findings:
 - Hidden states reach about 320, so squaring them overflows FP16.
 
 ## Not included
-Image input, tool calls, contexts above 8,192 tokens.
+Image input. On the NPU alone also contexts above 8,192 tokens. On the GPU they follow the official scaling (compared with its module), and two facts were found again in 11,848 tokens; above that nothing was tested.
 
 ## Rebuild
     gcc -O3 -march=native -shared -fPIC -o src/libquant.so src/quant.c -lm

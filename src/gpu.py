@@ -16,9 +16,10 @@ def open_engine(path, ctx_len=4096, gpu=True, **k):
     return R.Engine(path, ctx_len, **k)
 class GpuEngine(R.Engine):
     COST, DRAFT = (1, 1.2, 1.38, 1.54, 1.76, 1.9, 2.05, 2.2), .45
-    def __init__(s, path, ctx_len=4096, verbose=True, draft=True, opts=""):
-        t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.n = 0; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.prof = 0; s.pool = ThreadPoolExecutor(1)
-        o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={MT} -DRR={RR} {opts}"; src = open(HERE + "/gpu.cl").read(); import hashlib; tag = hashlib.sha1((o + src).encode()).hexdigest()[:12]
+    def __init__(s, path, ctx_len=4096, verbose=True, draft=True, opts="", win=WIN):
+        """win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
+        t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.prof = 0; s.pool = ThreadPoolExecutor(1)
+        o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={MT} -DRR={RR} -DFLOOR=8192 {opts}"; src = open(HERE + "/gpu.cl").read(); import hashlib; s.tag = tag = hashlib.sha1((o + src).encode()).hexdigest()[:12]
         s.ok(s.L.g_init(src.encode(), o.encode(), f"{path}/blobs/gpu_{tag}.bin".encode())); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
         s.draft_table = np.load(path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None; s.load(path); t1 = time.time(); s.build(); s.reset(); s.draft = Draft(s, path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None
         if verbose: print(f"weights {t1-t0:.1f}s, graphs+buffers {time.time()-t1:.1f}s", file=sys.stderr)
@@ -59,7 +60,7 @@ class GpuEngine(R.Engine):
     def build(s):
         F, h2 = np.float32, f16; D = lambda *a, t=F: s.buf(a, t, False); a_ = lambda x: x.ctypes.data; HS, HN, ID, WT = D(49, MT, H), D(49, MT, H), D(MT, 8, t=np.int32), D(MT, 8); s.IN, s.XH, s.LG = s.buf((MT, H)), s.buf((MT, H), h2), s.buf((8, NV + 2), h2); s.U = s.buf((4,), np.int32); s.FE = s.buf((MT, 4, H))
         X, Y, SK, Q, B, O, AY, PART, XE, ZE, YE, P, GX, GS, GZ, RO = D(3, MT, H, t=h2), D(MT, 8576), D(MT, 88), D(MT, 3072, t=h2), D(MT, 24, 1056), D(MT, 3072, t=h2), D(MT, H), D(MT, H), D(MT, H, t=h2), D(MT * 8, 1152, t=h2), D(MT * 8, H), D(400 + MT * 8, t=np.int32), D(4, MT, 2, H), D(4, MT, 2), D(4, MT, 64), D(MT, 128)
-        U = a_(s.U); blocks = []; s.vis = []; keep = []; wide = 18 * 16
+        U = a_(s.U); blocks = []; s.vis = []; s.kv = []; s.past = []; keep = []; wide = 18 * 16
         def I4(*v): a = np.array((*v, 0, 0, 0, 0)[:4], np.int32); keep.append(a); return ("4", a_(a))
         def add(name, args, gx, gy, lx, per=1, par=0, lo=1, hi=MT):
             args = [x if isinstance(x, tuple) else ("p", x) for x in args]; v = np.array([x[1] for x in args], np.uint64); return s.ok(s.L.g_add(name.encode(), "".join(x[0] for x in args).encode(), a_(v), gx, gy, lx, per, par, lo, hi))
@@ -68,7 +69,7 @@ class GpuEngine(R.Engine):
             full, bound, loop = l % 6 == 5, l % 6 == 0, 18 <= v < 42; src = v
             if v == 6: first = list(blocks)
             if v in (18, 30): bank = (blocks[2], v); src, blocks = 6, list(first)
-            cap = s.PF + 1 if full else WIN; FB, HB, AW, AS = s.FB[l], s.HB[l], s.AW[l], s.AS[l]; KR, VR, AR, MR, KC, VC = D(RR, 1024, t=h2), D(RR, 1024, t=h2), D(RR, H, t=h2), D(RR, H, t=h2), D(8, cap, 128, t=h2), D(8, cap, 128, t=h2); blk, cfg = I4(*blocks), I4(len(blocks), src, *(bank if loop else (0, 0))); multi = full or loop
+            cap = s.PF + 1 if full else s.win; FB, HB, AW, AS = s.FB[l], s.HB[l], s.AW[l], s.AS[l]; KR, VR, AR, MR, KC, VC = D(RR, 1024, t=h2), D(RR, 1024, t=h2), D(RR, H, t=h2), D(RR, H, t=h2), D(8, cap, 128, t=h2), D(8, cap, 128, t=h2); s.kv.append((KC, VC, cap, full)); s.past += [(KR, 2048), (VR, 2048), (AR, 2 * H), (MR, 2 * H)]; blk, cfg = I4(*blocks), I4(len(blocks), src, *(bank if loop else (0, 0))); multi = full or loop
             gates = lambda i0, n: loop and (add("gate_down", (HB, GX, GS, GZ, i(i0), i(n)), 64 * 16, n, 16), add("gate_up", (HB, FB, GX, GZ, X, XE, i(i0), i(n), i(full)), 36 * 16, n, 36 * 16))
             rows = lambda *args, R: add("rows8", args, R // 4 * 16, 1, 16, 8)
             c = add("pre", (HN, FB, X, GX, GS, blk, cfg, i(full), i(loop), loc(18 * 8)), wide, 3 if multi else 1, wide); gates(0, 3)
@@ -88,8 +89,56 @@ class GpuEngine(R.Engine):
         if x is not None: s.XH[:n] = x[:n] / 16; s.U[0] = n
         s.ok(s.L.g_run(s.end, s.end + 1, int(s.U[0]), s.prof)); return s.LG[:, :NV]
     def reset(s):
-        s.n = 0
+        s.n = s.hi = s.base = 0; s.marks = {}
         if s.draft: s.draft.reset()
+    # Going back and saving. The caches are indexed by position, so an earlier position is still there until its slot is reused: never for the global layers,
+    # after `win` positions for the sliding ones, after RR for the convolution inputs. mark() keeps the 3 convolution inputs a restart needs.
+    def copy(s, to, a, n): s.ok(s.L.g_copy(to, a, n))
+    def mark(s):
+        if s.n and s.n not in s.marks:
+            a = np.empty(3 * sum(w for _, w in s.past), np.uint8); o = a.ctypes.data
+            for p, w in s.past:
+                for j in (1, 2, 3): s.copy(o, p + (s.n - j & RR - 1) * w, w); o += w
+            if s.draft: s.draft.flush()
+            s.marks[s.n] = a, s.draft and s.draft.ctx
+    def reach(s, p):
+        """the latest position up to p that rewind() can go to"""
+        ok = lambda q: q == s.n or (q >= s.base and max(0, q - 1023) >= s.hi - s.win); near = min(p, s.n)
+        if near and (near == s.n or (s.hi - near <= RR - 3 and ok(near))): return near
+        return max((q for q in s.marks if q <= p and ok(q)), default=0)
+    def rewind(s, p):
+        if p == s.n: return
+        if p == 0: return s.reset()
+        m = s.marks.get(p)
+        if m:
+            o = m[0].ctypes.data
+            for q, w in s.past:
+                for j in (1, 2, 3): s.copy(q + (p - j & RR - 1) * w, o, w); o += w
+        s.marks = {q: v for q, v in s.marks.items() if q <= p}; s.n = p
+        if s.draft: s.draft.rewind(p, m and m[1])
+    def pieces(s, p):
+        """(address, bytes) of everything the first p tokens left in the caches that a continuation reads"""
+        for K, V, cap, full in s.kv:
+            a, b = 0 if full else max(0, p - 1023) // 16, (p + 15) // 16; c = cap // 16; runs = [(a, b)] if a // c == (b - 1) // c else [(a, b // c * c), (b // c * c, b)]
+            for X in (K, V):
+                for h in range(8):
+                    for u, v in runs:
+                        if v > u: yield X + (h * cap + u % c * 16) * 256, (v - u) * 4096
+    def save(s, f, p):
+        """the state after p tokens (a marked position) into an open file"""
+        a, ctx = s.marks[p]; f.write(a.data); b = np.empty(1 << 26, np.uint8); o = 0
+        for q, n in s.pieces(p):
+            for k in range(0, n, len(b)):
+                m = min(len(b), n - k)
+                if o + m > len(b): f.write(b[:o].data); o = 0
+                s.copy(b.ctypes.data + o, q + k, m); o += m
+        f.write(b[:o].data)
+        if s.draft: s.draft.save(f, p, ctx)
+    def restore(s, f, p):
+        s.reset(); a = np.empty(3 * sum(w for _, w in s.past), np.uint8); full = lambda b: f.readinto(b.data) == b.nbytes or (_ for _ in ()).throw(OSError("saved state is cut short")); full(a); b = np.empty(1 << 26, np.uint8)
+        for q, n in s.pieces(p):
+            for k in range(0, n, len(b)): m = min(len(b), n - k); full(b[:m]); s.copy(q + k, b.ctypes.data, m)
+        ctx = s.draft.restore(f, p) if s.draft else None; s.marks[p] = a, ctx; s.hi = s.base = p; s.n = p + 1; s.rewind(p)
     def warm(s):
         s.run([0]); s.check([0] * 8); s.forward([0])
         if s.draft: s.draft.guess(0, lambda i, v: (int(i[0]), None), lambda c: False)
@@ -109,7 +158,7 @@ class GpuEngine(R.Engine):
         if s.draft: s.draft.start(s.feat)                                    # the NPU works while the GPU does the output layer
         y = s.head(); s.time["head"] += time.perf_counter() - t; return y[:len(toks)]
     def run(s, toks, upto=None):
-        n = len(toks); assert n <= MT and s.n + n <= s.PF + 1, "context full"; t0 = time.perf_counter(); s.IN[:n] = s.emb[toks]; s.U[:2] = n, s.n; t1 = time.perf_counter()
+        n = len(toks); assert n <= MT and s.n + n <= s.PF + 1, "context full"; s.hi = max(s.hi, s.n + n); t0 = time.perf_counter(); s.IN[:n] = s.emb[toks]; s.U[:2] = n, s.n; t1 = time.perf_counter()
         s.ok(s.L.g_run(0, s.end if upto is None else s.vis[upto][1], n, s.prof)); s.feat = s.FE[:n].copy(); s.now = n; s.time["host"] += t1 - t0; s.time["gpu"] += time.perf_counter() - t1; s.time["steps"] += 1
     def commit(s, k):
         """keep the first k tokens of the last run(); the caches are indexed by position, so the rest is simply overwritten later"""

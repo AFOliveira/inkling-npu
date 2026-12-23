@@ -115,13 +115,14 @@ SG kernel void rows16(global const half *HB, global const half *X, global float 
 // per token 64 pieces: 24 queries, 8 keys, 8 values, 24 rows of the distance bias
 SG kernel void qkv(global const float *Y, global const float *SK, global const float *FB, global const half *HB, global half *Q, global half *KR, global half *VR, global half *KC, global half *VC, global float *B, global const int *U, int full, int cap) {
   int j = get_group_id(0), t = get_group_id(1), pos = U[1], p = pos + t, l = L; global const float *y = Y + t * ROWS;
-  if (j < 24) { float8 q = RF8(y + j * 128); float n = sub_group_reduce_add(sum8(q * q)); WH8(Q + (t * 24 + j) * 128, convert_half8(q * fmin(1.f, 22.627417f * rsqrt(n + 1e-9f)))); }
+  float tau = full && p >= FLOOR ? 1 + .1f * log((p + 1) / (float)FLOOR) : 1.f;      // global layers sharpen their attention in long contexts
+  if (j < 24) { float8 q = RF8(y + j * 128); float n = sub_group_reduce_add(sum8(q * q)); WH8(Q + (t * 24 + j) * 128, convert_half8(q * fmin(1.f, 22.627417f * rsqrt(n + 1e-9f)) * tau)); }
   else if (j < 40) { int v = j >= 32, h = (j - 24) & 7, o = (v ? R_V : R_K) + h * 128; global const float *Y0 = Y + o, *tap = FB + (v ? V_CONV : K_CONV) + h * 128; global half *R = (v ? VR : KR) + h * 128; float8 x = RF8(y + o), z = x;
     for (int k = 0; k < 4; k++) { float8 a = RF8(tap + k * 1024); if (full) a += SK[t * 88 + (v ? 56 : 24) + h * 4 + k]; z += a * PAST(Y0, ROWS, R, 1024, k); }
     WH8(R + (p & (RR - 1)) * 1024, convert_half8(x)); z *= full ? 1 / 3.f : 0.4472135955f; float n = sub_group_reduce_add(sum8(z * z)); int c = p % cap;
     if (v) WH8(VC + (h * cap + c) * 128, convert_half8(z * rsqrt(n / 128 + 1e-12f)));
     else { half8 k = convert_half8(z * fmin(1.f, 22.627417f * rsqrt(n + 1e-9f))); global half *d = KC + (h * cap + (c & ~15)) * 128 + l * 16 + (c & 15); d[0] = k.s0; d[256] = k.s1; d[512] = k.s2; d[768] = k.s3; d[1024] = k.s4; d[1280] = k.s5; d[1536] = k.s6; d[1792] = k.s7; } }
-  else { int h = j - 40; float r = RF1(y + R_R + h * 16); r *= fmin(1.f, 8 * rsqrt(sub_group_reduce_add(r * r) + 1e-9f)); float rb[16];
+  else { int h = j - 40; float r = RF1(y + R_R + h * 16); r *= fmin(1.f, 8 * rsqrt(sub_group_reduce_add(r * r) + 1e-9f)) * tau; float rb[16];
 #define RB(k) rb[k] = sub_group_broadcast(r, k);
     RB(0) RB(1) RB(2) RB(3) RB(4) RB(5) RB(6) RB(7) RB(8) RB(9) RB(10) RB(11) RB(12) RB(13) RB(14) RB(15)
     for (int c = max(0, 1023 - p) & ~127; c < 1024; c += 128) { float8 a = 0; for (int k = 0; k < 16; k++) a += rb[k] * F8(RH8(HB + RP + k * 1024 + c)); WF8(B + (t * 24 + h) * 1056 + 16 + c, a); } }
