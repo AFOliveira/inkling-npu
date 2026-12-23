@@ -81,6 +81,9 @@ Image input, tool calls, contexts above 8,192 tokens.
     .venv/bin/python src/get_driver.py                  # Intel's OpenCL driver into driver/, hashes checked, no root (needs the render group)
     (cd driver/deb && apt-get download opencl-c-headers && dpkg-deb -x opencl-c-headers*.deb ../root)
     gcc -O2 -shared -fPIC -Idriver/root/usr/include -o src/libgpu.so src/gpu.c -l:libOpenCL.so.1
+    # Original weights, 19.5 GB, only needed to convert again or for the ref/ checks (deleted here after converting):
+    curl -L -C - -o models/src/model-00001-of-00001.safetensors https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/model-00001-of-00001.safetensors
+    echo "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1  models/src/model-00001-of-00001.safetensors" | sha256sum -c
     .venv/bin/python src/convert_experts.py models/i4cw && .venv/bin/python src/convert_rest.py models/i4cw && .venv/bin/python src/convert_draft.py models/i4cw
 
 Checks: `ref/` holds the CPU reference (official transformers code, separate `.venv-ref`); `src/check_e2e.py`, `src/check_prefill.py`, `src/check_long.py` and `src/check_spec.py` compare the engine with it (`NPU_ONLY=1` for the NPU version). `src/check_chat.py` tests conversation state, `src/check_speed.py` guessing against single tokens.
