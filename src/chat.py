@@ -7,12 +7,29 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EFFORT = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "max": 0.99}
 # how often a guess is right given the draft's confidence, and (each engine knows) the cost of checking n tokens relative to running one
 CALIB = (0, .5, .75, .85, .93, .97, 1.), (.03, .25, .36, .55, .70, .90, .98)
+class Repeats:
+    """Much of what a model writes about code is already in the conversation. Finds the latest tokens there and says what followed: guesses that cost nothing"""
+    RIGHT = np.interp(np.arange(65), (3, 5, 7, 10, 16, 32, 64), (.65, .69, .81, .91, .95, .98, .99))      # how often the next token is the same, given how many before it were (measured, exp/pmu/m34_look.py)
+    def __init__(s): s.h, s.at = [], {}
+    def add(s, toks):
+        for t in toks:
+            s.h.append(t)
+            if len(s.h) >= 3: s.at.setdefault(tuple(s.h[-3:]), []).append(len(s.h))
+    def find(s, extra, most):
+        """what followed the longest match with the conversation + `extra`: (tokens, for each the chance that it is right if those before it are)"""
+        h, best, to = s.h, 2, 0; n0 = len(h); h.extend(extra); n = len(h)
+        for i in reversed(s.at.get(tuple(h[-3:]), [])[-17:]):
+            m = 3
+            while m < 64 and i > m and h[i - 1 - m] == h[n - 1 - m]: m += 1
+            if m > best and i < n: best, to = m, i
+        g = h[to:to + most] if best > 2 else []; del h[n0:]; return g, s.RIGHT[np.minimum(best + np.arange(len(g)), 64)]
 class Chat:
+    EDGE, LEARN, HOPE = 1., .05, .7              # repeated text alone, without the draft, from this multiple of the draft's rate on; how fast trust in it changes
     def __init__(s, engine, system="", effort="none", temp=0.7, top_p=0.95, seed=None, guess=True):
-        s.guess, s.t1, s.cs, s.count = guess, .07 if engine.DRAFT > .3 else .2, 1., {}
+        s.guess, s.t1, s.cs, s.count = guess, engine.T1, 1., {}; s.td = engine.DRAFT
         s.e, s.T, s.system, s.effort, s.temp, s.top_p, s.rng = engine, Tokenizer.from_file(ROOT + "/models/src/tokenizer.json"), system, EFFORT[effort], temp, top_p, np.random.default_rng(seed)
         s.t = {k: s.T.token_to_id(f"<|{k}|>") for k in ("message_system", "message_user", "message_model", "content_text", "content_thinking", "end_message", "content_model_end_sampling")}; assert None not in s.t.values(); s.busy = s.stop = False; s.left = 1 << 30; s.reset()
-    def reset(s): s.e.reset(); s.pending, s.fresh = [], True
+    def reset(s): s.e.reset(); s.pending, s.fresh, s.seen = [], True, Repeats()
     def text(s, x):                                                # typed text is never read as control tokens
         s.T.encode_special_tokens = True; ids = s.T.encode(x, add_special_tokens=False).ids; s.T.encode_special_tokens = False; return ids
     def msg(s, role, x): return [s.t["message_" + role], s.t["content_text"], *s.text(x), s.t["end_message"]]
@@ -34,31 +51,49 @@ class Chat:
         if s.rng.random() * q[1][q[0] == tok][0] < pt: return None
         o = {int(a): b for a, b in zip(*q)}; r = np.maximum(d[1] - np.array([o.get(int(a), 0.) for a in d[0]]), 0); return s.draw((d[0], r / r.sum())) if r.sum() > 0 else s.draw(d)
     def steps(s, last):
-        """after token `last` (not yet run): yields lists of new tokens; the last one of each list has not been run yet. Guesses more when that has been paying off."""
-        e = s.e; COST = e.COST; wait = pause = 0; gain = .3; td = e.DRAFT                  # gain: running average, in single steps, of what a draft saved
+        """after token `last` (not yet run): yields lists of new tokens; the last one of each list has not been run yet. Guesses come from the draft model and from repeated text.
+        How many are checked may depend on the tokens before a guess but never on the guess itself: otherwise judge() would no longer follow the main model's distribution exactly."""
+        e = s.e; sizes = {**dict(enumerate(e.COST, 1)), **e.WIDE}; cost = np.interp(np.arange(max(sizes) + 1), list(sizes), list(sizes.values())); most = len(cost) - 2; END = s.t["content_model_end_sampling"]
+        wait = pause = 0; gain = .3; td = e.DRAFT; rate = 1.5; trust = 1.; s.seen.add([last])      # gain: running average, in single steps, of what a draft saved. rate: tokens per single step's time with drafts. trust: how repeated text does against what was expected
+        def best(S, P, n, td):                                     # n tokens so far, S of them expected to stay, then guesses with these chances: how many to add, and the rate
+            v = (S + np.concatenate([[0], np.cumprod(P).cumsum()])) / (cost[n:n + len(P) + 1] * s.cs + td); k = int(v.argmax()); return k, v[k]
         while True:
-            t0 = time.perf_counter(); g, n = [], 1; tried = bool(e.draft and s.guess and wait == 0 and e.PF - e.n > 8); wait = max(0, wait - 1)
-            if tried:
-                P = []; g, c = e.draft.guess(last, s.pick, lambda c: (P.append((P[-1] if P else 1) * np.interp(c[-1], *CALIB)), P[-1] < .2)[1]); td = (time.perf_counter() - t0) / s.t1
-                n = max(range(1, min(len(P) + 1, s.left) + 1), key=lambda n: (1 + sum(P[:n - 1])) / (COST[n - 1] * s.cs + td)); g = g[:n - 1]
-            t1 = time.perf_counter()
+            t0 = time.perf_counter(); room = min(most, s.left - 1, e.PF - e.n - 1) if s.guess else 0; g, src, tried = [], [], False
+            if room > 0:
+                r, P = s.seen.find([], room); k, v = best(1, P * trust, 1, 0); tried = bool(e.draft and wait == 0 and e.PF - e.n > 8 and (k == 0 or v < rate * s.EDGE)); wait = max(0, wait - 1)
+                one = lambda t: (t, None if s.temp <= 0 else (np.array([t]), np.ones(1)))
+                if tried:
+                    S, now = 1., 1.
+                    def pick(ids, v):
+                        nonlocal S, now
+                        if len(g) >= room: return None
+                        c = float(np.interp(1 / np.exp(v - v[0]).sum(), *CALIB)); r, P = s.seen.find([t for t, _ in g], 1); copy = len(r) and P[0] * trust > c; c = P[0] * trust if copy else c
+                        if best(S, np.r_[now * c, np.full(max(0, len(e.COST) - 2 - len(g)), max(c, s.HOPE))], len(g) + 1, s.td)[0] == 0: return None      # later guesses count as at least HOPE
+                        now *= c; S += now; g.append(one(r[0]) if copy else s.pick(ids, v)); src.append(copy); return g[-1]
+                    out, _ = e.draft.guess(last, pick, lambda c: False); td = s.td = (time.perf_counter() - t0) / s.t1
+                    if len(g) == len(e.COST) - 1 and room > len(g):         # all of the draft used: does repeated text go on from there?
+                        r, P = s.seen.find([t for t, _ in g], room - len(g)); P = P * trust
+                        if len(r): P[0] *= now; k, _ = best(S, P, len(g) + 1, td); g += map(one, r[:k]); src += [True] * k
+                elif k and v > 1.05 / s.cs: g = [*map(one, r[:k])]; src = [True] * k
+            n = len(g) + 1; t1 = time.perf_counter()
             if n == 1: new = [s.draw(s.dist(e.forward([last], raw=True)))]; s.t1 += .1 * (time.perf_counter() - t1 - s.t1)
             else:
                 y = e.check([last] + [t for t, _ in g]); new = []
                 for i, (tok, q) in enumerate(g):
                     r = s.judge(s.dist(y[i]), tok, q)
+                    if src[i]: trust = min(1, trust + s.LEARN * ((r is None) - trust))
                     if r is not None: new.append(r); break
                     new.append(tok)
-                    if tok == s.t["content_model_end_sampling"]: break
+                    if tok == END: break
                 else: new.append(s.draw(s.dist(y[len(g)])))
-                e.commit(len(new)); s.cs += .1 * ((time.perf_counter() - t1) / s.t1 / COST[n - 1] - s.cs)
-            if tried: won = len(new) - (COST[n - 1] * s.cs if n > 1 else 1) - td; gain += .2 * (won - gain); pause = 0 if gain > 0 or won > 1 else min(32, 2 * pause or 2); wait = pause      # not paying off: try less and less often, until it clearly does once
-            s.count[n] = s.count.get(n, 0) + 1; s.tries += tried; last = new[-1]; yield new
+                e.commit(len(new)); s.cs += .1 * ((time.perf_counter() - t1) / s.t1 / cost[n] - s.cs)
+            if tried: won = len(new) - (cost[n] * s.cs if n > 1 else 1) - td; rate += .2 * (len(new) / (cost[n] + td) - rate); gain += .2 * (won - gain); pause = 0 if gain > 0 or won > 1 else min(32, 2 * pause or 2); wait = pause      # not paying off: try less and less often, until it clearly does once
+            s.count[n] = s.count.get(n, 0) + 1; s.tries += tried; s.seen.add(new); last = new[-1]; yield new
     def reply(s, user, max_new=1024):
         """yields (kind, text) with kind 'thinking' or 'text'; statistics are left in s.stats"""
-        ids = s.pending + s.prompt(user); s.fresh = False; s.pending = []; room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
+        had = len(s.pending[:1]); ids = s.pending + s.prompt(user); s.fresh = False; s.pending = []; room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
         if len(ids) + 8 > room: raise RuntimeError(f"context full ({s.e.n} of {s.e.PF + 1} tokens used): /reset to start over")
-        t0 = time.time(); first = s.draw(s.dist(s.e.prefill(ids, raw=True))); t1 = time.time(); kind, buf, shown, n, done = "text", [], "", 0, False; limit = min(max_new, room - len(ids) - 1); more = s.steps(first); new = [first]; s.count, s.tries = {}, 0; s.stop = False
+        t0 = time.time(); s.seen.add(ids[had:]); first = s.draw(s.dist(s.e.prefill(ids, raw=True))); t1 = time.time(); kind, buf, shown, n, done = "text", [], "", 0, False; limit = min(max_new, room - len(ids) - 1); more = s.steps(first); new = [first]; s.count, s.tries = {}, 0; s.stop = False
         while True:
             for tok in new:
                 n += 1

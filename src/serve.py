@@ -131,7 +131,7 @@ class Model:
         y = s.read(full, {head - TAIL if head - TAIL > 1000 else len(ids), len(ids)}, alive); s.turn = len(ids); t1 = time.time()
         if tools and open_: y[t["content_thinking"]] = -1e4                      # no thinking: open an answer or a tool call right away
         if must: y[t["content_text"]] = -1e4
-        r = Reader(R, None if effort else "name" if tools else "text", open_); tok = c.draw(c.dist(y)); new, out, done = [tok], [], False; c.count, c.tries, c.stop = {}, 0, False; more = c.steps(tok); END = t["content_model_end_sampling"]
+        r = Reader(R, None if effort else "name" if tools else "text", open_); tok = c.draw(c.dist(y)); new, out, done = [tok], [], False; c.count, c.tries, c.stop = {}, 0, False; c.seen = type(c.seen)(); c.seen.add(full.tolist()); more = c.steps(tok); END = t["content_model_end_sampling"]
         try:
             while True:
                 for tok in new:

@@ -175,7 +175,7 @@ SG kernel void out4(global const uchar *W0, global const half *X, global float *
 #define OUT4N(N, CV) SG kernel void out4_##N(global const uchar *W0, global const half *X, global float *Y, global const int *U) { int g = get_group_id(0), t = 0; OUT4 ROWS4(N, CV) }
 BATCHES(OUT4N, )
 // output layer
-#define LOG4 const int cols = H, step = NVR; int row = g * 4; global const uchar *W = W0 + (long)g * 4992; global const half *sc = (global const half *)(W + 4 * I), *x0 = X + U[3] * H;
+#define LOG4 const int cols = H, step = NVR; int row = g * 4; global const uchar *W = W0 + (long)g * 4992; global const half *sc = (global const half *)(W + 4 * I), *x0 = X + U[3] * H; Y += U[2] * NVR;
 #define LOG4N(N, CV) SG kernel void log4_##N(global const uchar *W0, global const half *X, global half *Y, global const int *U) { int g = get_group_id(0), t = 0; LOG4 ROWS4(N, CV) }
 BATCHES(LOG4N, convert_half)
 // fp16 rows: sink scores (24) from the query input, dynamic taps for keys and values (32 each, global layers only)

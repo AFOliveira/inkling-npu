@@ -1,7 +1,7 @@
 """The main model on the laptop's Arc iGPU, the draft model and the output layer on the NPU. Same interface as runtime.Engine."""
 import runtime as R, ctypes, glob, json, os, sys, time, numpy as np, openvino as ov, graphs as G
 from runtime import H, NV, LAYERS, TAPS, Draft, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
-HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN = 128, 256, 1152; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
+HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN, MOST = 128, 256, 1152, 32; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
 AO, AZ, WZ = 2144 * 4992, 2144 * 4992 + 576 * 6656, 50015 * 4992      # INT4 with a scale per 48 columns: a layer's rows for query, gate, distance, key, value, then its output rows from AO on; the output layer
 def library():
     """Intel's OpenCL driver from driver/ (unpacked, not installed), else whatever the system has"""
@@ -41,7 +41,7 @@ class GpuDraft(Draft):
     def block(d, last):
         e = d.e; d.x[0] = e.emb[last]; d.u[:2] = d.n, d.junk; d.turn(d.cs, d.n); t = e.ok(e.L.g_submit(d.first, d.last, 8, e.prof)); o = e.head(0, 8, False); e.ok(e.L.g_wait(t)); return e.XH[:8].astype(np.float32) * 16, lambda: (e.ok(e.L.g_wait(o)), e.LG[:, :NV])[1]      # the chain's fixed part is computed while the GPU does the output layer
 class GpuEngine(R.Engine):
-    COST, DRAFT = (1, 1.28, 1.52, 1.66, 1.92, 2.08, 2.26, 2.4), .27
+    T1, COST, DRAFT, WIDE = .043, (1, 1.3, 1.48, 1.73, 1.87, 2.05, 2.24, 2.35), .22, {9: 2.85, 12: 3.14, 16: 3.56, 24: 4.55, 32: 5.37}      # exp/pmu/m35_cost.py; WIDE: larger batches, for repeated text
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True, opts="", win=WIN, grab=False):
         """win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
         t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.grab = grab; s.prof = 0; s.pool = ThreadPoolExecutor(1)
@@ -96,7 +96,7 @@ class GpuEngine(R.Engine):
         s.ES, s.FB, s.HB = ([put(x) for x in a] for a in (ES, FB, HB)); s.fill(jobs)
     def build(s):
         s.big = s.ok(s.L.g_program(s.src.encode(), (s.o + " -DBIG -cl-intel-256-GRF-per-thread").encode(), (s.blob + "b.bin").encode())); s.L.g_use(s.main)      # for more than 8 tokens: half the threads, twice the registers each
-        F, h2 = np.float32, f16; D = lambda *a, t=F: s.buf(a, t, False); a_ = lambda x: x.ctypes.data; HS, HN, ID, WT = D(49, MT, H), D(49, MT, H), D(MT, 8, t=np.int32), D(MT, 8); s.IN, s.XH, s.LG = s.buf((MT, H)), s.buf((MT, H), h2), s.buf((8, NV + 2), h2); s.U, s.UL = s.buf((8,), np.int32), s.buf((8,), np.int32); s.FE = s.buf((MT, 4, H))    # U: tokens, position, guess, first token to read; UL: the same for the output layer
+        F, h2 = np.float32, f16; D = lambda *a, t=F: s.buf(a, t, False); a_ = lambda x: x.ctypes.data; HS, HN, ID, WT = D(49, MT, H), D(49, MT, H), D(MT, 8, t=np.int32), D(MT, 8); s.IN, s.XH, s.LG = s.buf((MT, H)), s.buf((MT, H), h2), s.buf((MOST, NV + 2), h2); s.U, s.UL = s.buf((8,), np.int32), s.buf((8,), np.int32); s.FE = s.buf((MT, 4, H))    # U: tokens, position, guess, first token to read; UL: the same for the output layer
         XI = D(3, MT, 2496, t=np.int8); ZI = D(MT * 8, 1216, t=np.int8); X, Y, SK, Q, B, O, AY, PART, XE, ZE, YE, P, GX, GS, GZ, RO = D(3, MT, H, t=h2), D(MT, 8576), D(MT, 88), D(MT, 3072, t=h2), D(MT, 24, 1056), D(MT, 3072, t=h2), D(MT, H), D(MT, H), D(MT, H + 64, t=np.int8), D(MT * 8, 1152, t=h2), D(MT * 8, H), D(400 + MT * 8, t=np.int32), D(4, MT, 2, H), D(4, MT, 2), D(4, MT, 64), D(MT, 128)
         U = a_(s.U); s.first = s.L.g_count(); s.vis = []; s.kv = []; s.past = []; keep = []; wide = 18 * 16
         def I4(*v): a = np.array((*v, 0, 0, 0, 0)[:4], np.int32); keep.append(a); return ("4", a_(a))
@@ -209,9 +209,11 @@ class GpuEngine(R.Engine):
         if x is not None: s.XH[:n] = x / 16
         s.head(0, n); return s.LG[:, :NV]
     def check(s, toks):
-        t = s.start(toks); h = s.head(0, len(toks), False); s.finish(t, len(toks))
+        t = s.start(toks); n = len(toks); h = s.head(0, min(n, 8), False); s.finish(t, n)
         if s.draft: s.draft.start(s.feat)                                    # the NPU works while the GPU does the output layer
-        s.ok(s.L.g_wait(h)); return s.LG[:len(toks), :NV]
+        s.ok(s.L.g_wait(h))
+        for i in range(8, n, 8): s.UL[2] = i; s.head(i, min(n - i, 8))       # the output layer takes 8 at a time
+        s.UL[2] = 0; return s.LG[:n, :NV]
     def start(s, toks, upto=None):
         n = len(toks); assert n <= MT and s.n + n <= s.PF + 1, "context full"; s.hi = max(s.hi, s.n + n); s.IN[:n] = s.emb[toks]; s.U[:2] = n, s.n; s.turn(n); s.at = time.perf_counter(); return s.ok(s.L.g_submit(s.first, s.end if upto is None else s.vis[upto][1], n, s.prof))
     def turn(s, n):

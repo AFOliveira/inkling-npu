@@ -20,7 +20,7 @@ LIB.likely.argtypes, LIB.draft_likely.argtypes = [PTR, L, PTR, L, ctypes.c_int, 
 LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
 TAPS = {5: 0, 23: 1, 41: 2}                                                  # visits whose input states the draft model reads; its 4th input is the final norm output
 class Engine:
-    COST, DRAFT = (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46), .17              # time for a batch of n tokens, and for a draft, relative to one token (measured)
+    T1, COST, DRAFT, WIDE = .2, (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46), .17, {}              # time for a batch of n tokens, and for a draft, relative to one token (measured)
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True):
         t0 = time.time(); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
         s.P0, s.PS, s.PF = 511, 1023, ctx_len - 1; s.n = 0; s.time = dict(attn=0., experts=0., host=0., head=0., steps=0); s.pool = ThreadPoolExecutor(4); s.level = 0; s.trace = s.draft = None; s.ex, s.gw = np.zeros(128, np.int32), np.zeros((128, 8), np.float32)
@@ -294,10 +294,12 @@ class Draft:
         if d.new: d.absorb(d.C)
         b["mask"][0, :d.P] = -1e4; b["mask"][0, :min(d.n, d.P)] = 0; b["mask"][0, (d.n + np.arange(d.junk)) % d.P] = -1e4; d.rope(b, "b", d.n, d.B); b["x"][0] = e.emb[last]; r.infer(); return b["h"].astype(np.float32), lambda: e.output(b["h"])
     def guess(d, last, pick, stop):
-        """guess what follows token `last`. pick(ids, values) -> (token, its distribution); stop(confidences) -> bool ends the chain early."""
+        """guess what follows token `last`. pick(ids, values) -> (token, its distribution), or None to end the chain; stop(confidences) -> bool ends the chain early."""
         e, pc = d.e, time.perf_counter; t0 = pc(); h, logits = d.block(last); fixed = h @ d.rnn[:, 512:512 + H].T + d.rnn[:, 512 + H:] @ d.ctx + d.rb; hy = logits(); t1 = pc(); LIB.likely(ptr(hy) + hy.strides[0], hy.strides[0] // 2, ptr(d.w2b), NV, d.B - 1, d.K, ptr(d.cand), ptr(d.many)); st = np.zeros(256, np.float32); out, prev = [], last; ids, val, conf = np.zeros(64, np.int32), np.zeros(64, np.float32), []
         for i in range(1, d.B):
             j = fixed[i] + d.rnn[:, :512] @ np.concatenate([st, d.w1[prev].astype(np.float32)]); g = 1 / (1 + np.exp(-j[:256])); st = (g * st + (1 - g) * np.tanh(j[256:512])).astype(np.float32); lat = np.ascontiguousarray(np.tanh(j[512:]), np.float32)
-            LIB.draft_likely(ptr(hy) + i * hy.strides[0], ptr(d.w2), ptr(d.w2s), ptr(d.w2b), ptr(d.w2n), ptr(lat), ptr(d.cand[i - 1]), int(d.many[i - 1]), 64, ptr(ids), ptr(val)); v = np.tanh(val / 30) * 30; p = np.exp(v - v[0]); conf.append(float(p[0] / p.sum())); tok, q = pick(ids.copy(), v); prev = tok; out.append((tok, q))
+            LIB.draft_likely(ptr(hy) + i * hy.strides[0], ptr(d.w2), ptr(d.w2s), ptr(d.w2b), ptr(d.w2n), ptr(lat), ptr(d.cand[i - 1]), int(d.many[i - 1]), 64, ptr(ids), ptr(val)); v = np.tanh(val / 30) * 30; p = np.exp(v - v[0]); got = pick(ids.copy(), v)
+            if got is None: break
+            conf.append(float(p[0] / p.sum())); prev = got[0]; out.append(got)
             if stop(conf): break
         e.time["draft"] = e.time.get("draft", 0) + pc() - t0; e.time["chain"] = e.time.get("chain", 0) + pc() - t1; return out, conf
