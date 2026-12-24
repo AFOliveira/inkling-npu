@@ -33,15 +33,16 @@ runs each, mean (`exp/pmu/e2e.py`, `m33_copy.py`, `m44_read.py`).
 
 - **Accuracy against the version before**, 11,120 tokens of unseen text: loss 1.0402 -> 1.0441, a rise of 0.0039 ±0.0016, about 0.4%. Small, but
   measurable, although every single step had been within the noise. The most likely token is the same for 96.8% and right as often as before (75.8% against 75.9%;
-  `exp/pmu/m45_loss.py`). For scale: a file in which 3 bytes per million differ already changes 1.9% of them, because experts are often nearly tied. The attention matrices and the output layer went from INT8 to INT4; the inputs of experts and attention, the queries, keys and values to 8 bits.
+  `exp/pmu/m45_loss.py`). For scale: a file in which 3 bytes per million differ already changes 1.9% of them, because experts are often nearly tied.
+  What changed: attention matrices and output layer from INT8 to INT4; inputs of experts and attention, queries, keys and values to 8 bits.
 - **Against the original weights** (250 mixed tokens): same most likely token 95.2%, KL 0.026, loss 1.160 against 1.173 (`exp/pmu/m46_orig.py`). No standard benchmark has been run.
 - **Heat sets the pace:** in long runs the chip is at its long-term power limit almost all the time and the GPU runs at 1.3-1.7 of 2.25 GHz.
 - **Desktop:** 2,160 frames of 2560x1600 drawn at 60 per second while the model works: none late. Worst 6.3 ms while writing, 13.2 ms while reading a prompt (`exp/g14_frames.c`).
   Games and other heavy GPU programs were not tested.
 - **Guessing** pays on code and maths, less in chat, and hardly in Portuguese, because the draft model rarely guesses it right; there it is tried less and less often.
 - **Exactness:** the logits are identical to the bit however tokens are grouped into batches, also with wrong guesses in between (`src/check_exact.py`; beyond 8,192 tokens `src/check_far.py`). Guessing cannot change a greedy answer.
-- **Finding facts in long texts:** weak without thinking. Of three facts hidden in 2,000 to 16,000 tokens it found 2, 2, 1 and 1; with `--effort low` 3, 2 and 2 (2,000 to 8,000). What it
-  missed it had often seen, but took for a distractor. The version before answers all nine questions up to 8,000 tokens the same way (`exp/pmu/m47_recall.py`). In one short case the
+- **Finding facts in long texts:** weak without thinking. Of three facts hidden in 2,000 to 16,000 tokens it found 2, 2, 1 and 1; with `--effort low` 3, 2 and 2 (2,000 to 8,000).
+  Those last two misses were cut off after 400 tokens, while it was still debating whether the fact it had seen was a distractor. The version before answers all nine questions up to 8,000 tokens the same way (`exp/pmu/m47_recall.py`). In one short case the
   compressed weights were the cause: the original ones favour the right answer 58% to 26%, ours the wrong one 67% to 17% (`exp/g20_prompt.py`, `exp/g21_official.py`).
 
 ## Inside pi and OpenCode (`src/serve.py`)
