@@ -53,7 +53,7 @@ int g_add(const char *name, const char *kinds, const int64_t *v, long gx, long g
 }
 typedef cl_int (*copy_fn)(cl_command_queue, cl_bool, void *, const void *, size_t, cl_uint, const cl_event *, cl_event *);
 int g_copy(void *to, const void *from, size_t n) { static copy_fn f; if (!f) f = (copy_fn)clGetExtensionFunctionAddressForPlatform(pf, "clEnqueueMemcpyINTEL"); cl_int e = f(q, CL_TRUE, to, from, n, 0, 0, 0); return e ? fail("copy", e) : 0; }
-static struct { int a, b, T; double us; } seen[64]; static struct { cl_event e; double t0; int k, a, b, T, profile; } sub[4]; static int ns; static double done_at;
+static struct { int a, b, T; double us; } seen[4096]; static struct { cl_event e; double t0; int k, a, b, T, profile; } sub[4]; static int ns; static double done_at;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e6 + t.tv_nsec * 1e-3; }
 // queue commands a..b-1 (gy counts per `per` tokens, 0: once per batch) behind everything queued before; returns a ticket for g_wait. The first command is sent at
 // once, so that the GPU works while the rest is being prepared
@@ -63,7 +63,8 @@ int g_submit(int a, int b, int T, int profile) {
   for (int i = a; i <= last; i++) { Cmd *c = cmds + i; if (T < c->lo || T > c->hi || c->off) continue; size_t g[2] = {c->gx, c->gy ? c->gy * ((T + c->per - 1) / c->per) : 1}, l[2] = {c->lx, 1};
     if (c->alone) clEnqueueBarrierWithWaitList(Q, 0, 0, 0); if ((e = clEnqueueNDRangeKernel(Q, c->k, 2, 0, g, l, 0, 0, profile ? ev + i : i == last ? &sub[h].e : 0))) return fail(names[c->name], e);
     sent++; if (sent == 1 || sent == 8 || sent % 48 == 24) clFlush(Q); }
-  if (profile && last >= 0) { sub[h].e = ev[last]; clRetainEvent(ev[last]); } clFlush(Q); int k = 0; while (k < 63 && seen[k].b && !(seen[k].a == a && seen[k].b == b && seen[k].T == T)) k++; if (seen[k].a != a || seen[k].b != b || seen[k].T != T) { seen[k].a = a; seen[k].b = b; seen[k].T = T; seen[k].us = 0; } sub[h].k = k; return h;
+  if (profile && last >= 0) { sub[h].e = ev[last]; clRetainEvent(ev[last]); } clFlush(Q); unsigned k = (a * 31u + b * 17u + T) & 4095; for (int t = 0; t < 64 && seen[k].b && !(seen[k].a == a && seen[k].b == b && seen[k].T == T); t++) k = (k + 1) & 4095;
+  if (seen[k].a != a || seen[k].b != b || seen[k].T != T) { seen[k].a = a; seen[k].b = b; seen[k].T = T; seen[k].us = 0; } sub[h].k = k; return h;
 }
 // sleep for most of the time it took before, then look every 25 us: the driver's own wait wakes up about 0.5 ms late
 int g_wait(int h) {

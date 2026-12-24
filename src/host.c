@@ -208,16 +208,27 @@ void pack_experts(const uint8_t *e, uint8_t *o, long n) {
     for (int r = 0; r < 1152; r += 2) for (int c = 0; c < 9; c++) for (int i = 0; i < 4; i++, o += 128) memcpy(o, e + (r + (i & 1) + (i >> 1) * 1152L) * 1152 + c * 128, 128);
     for (int r = 0; r < H; r += 8) for (int c = 0; c < 9; c++) for (int i = 0; i < 8; i++, o += 64) memcpy(o, e + 2654208 + (r + i) * 576L + c * 64, 64); }
 }
-// INT8 rows of H columns -> INT4 with one fp16 scale per 48 columns: per 4 rows 4 x 1,152 bytes, then 4 x 3 x 16 scales. A scale belongs to lane l of the 16 GPU
-// lanes over 3 blocks of 256 columns; a block's low nibbles are its first 128 columns, the high ones the rest. Best of 12 scales by squared error
-void int4_rows(const int8_t *w, const float *sc, long rows, uint8_t *out) {
+// INT4 rows for the GPU, by fours: a block of 256 columns (128 bytes) of each of the 4 rows in turn, then 4 x cols / 48 fp16 scales. The kernels read a block as 16-bit
+// words; word k * 16 + l holds columns (j * 4 + k) * 16 + l in its nibbles j = 0..3. A scale belongs to lane l of the 16 GPU lanes over 3 blocks.
+// x: one row's nibbles (-8..7), s: its scales, each to be multiplied with sc
+static void int4_put(const int8_t *x, const float *s, float sc, long r, long cols, uint8_t *out) {
+  uint8_t *p = out + r / 4 * (2 * cols + 4 * cols / 48 * 2), *o = p + (r & 3) * 128; uint16_t *z = (uint16_t *)(p + 2 * cols) + (r & 3) * cols / 48;
+  for (long g = 0; g < cols / 48; g++) z[g] = _cvtss_sh(s[g] * sc, 0);
+  for (long b = 0; b < cols / 256; b++, x += 256, o += 512) for (int c = 0; c < 64; c++) { o[2 * c] = (x[c] & 15) | (x[c + 64] & 15) << 4; o[2 * c + 1] = (x[c + 128] & 15) | (x[c + 192] & 15) << 4; }
+}
+// nibbles q [rows][cols] with their scales s [rows][cols / 48] and a scale sc per row, in that order
+void int4_pack(const int8_t *q, const float *s, const float *sc, long rows, long cols, uint8_t *out) {
+  _Pragma("omp parallel for num_threads(12)") for (long r = 0; r < rows; r++) int4_put(q + r * cols, s + r * (cols / 48), sc[r], r, cols, out);
+}
+// INT8 rows -> the same by plain rounding, with the best of 12 scales by squared error
+void int4_rows(const int8_t *w, const float *sc, long rows, long cols, uint8_t *out) {
 #pragma omp parallel for num_threads(12)
-  for (long r = 0; r < rows; r++) { uint8_t *p = out + r / 4 * 4992, *o = p + (r & 3) * 1152; uint16_t *s = (uint16_t *)(p + 4608) + (r & 3) * 48; const int8_t *x = w + r * H; memset(o, 0, 1152);
-    for (int m = 0; m < 3; m++) for (int l = 0; l < 16; l++) { int c[48], n = 0, top = 1; for (int b = 0; b < 3; b++) for (int h = 0; h < 2; h++) for (int k = 0; k < 8; k++) c[n++] = (m * 3 + b) * 256 + h * 128 + k * 16 + l;
+  for (long r = 0; r < rows; r++) { const int8_t *x = w + r * cols; int8_t y[3072]; float s[64];
+    for (int m = 0; m < cols / 768; m++) for (int l = 0; l < 16; l++) { int c[48], n = 0, top = 1; for (int b = 0; b < 3; b++) for (int h = 0; h < 2; h++) for (int k = 0; k < 8; k++) c[n++] = (m * 3 + b) * 256 + h * 128 + k * 16 + l;
       for (int i = 0; i < 48; i++) { int a = abs(x[c[i]]); if (a > top) top = a; }
       float best = 1e30f, z = 1; for (int k = 0; k < 12; k++) { float t = top / 7.5f * (1 - .05f * k), q = 1 / t, e = 0; for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] * q); v = v < -8 ? -8 : v > 7 ? 7 : v; float d = v * t - x[c[i]]; e += d * d; } if (e < best) { best = e; z = t; } }
-      s[m * 16 + l] = _cvtss_sh(z * sc[r] / 16, 0);                    // the kernel sees nibbles in the high half of a byte, times 16
-      for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] / z); int q = v < -8 ? -8 : v > 7 ? 7 : (int)v; o[c[i] / 256 * 128 + c[i] % 128] |= (q & 15) << (c[i] & 128 ? 4 : 0); } } }
+      s[m * 16 + l] = z; for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] / z); y[c[i]] = v < -8 ? -8 : v > 7 ? 7 : (int)v; } }
+    int4_put(y, s, sc[r], r, cols, out); }
 }
 
 // the draft's INT4 rows (columns in order, low nibble first) -> pairs of rows for d_rows: 128 bytes of one (columns 0-127 low, 128-255 high), 128 of the other

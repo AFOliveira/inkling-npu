@@ -13,8 +13,9 @@ for fn, at in dict(normalize=[PTR] * 2, pre_attn=[PTR, ctypes.c_int, ctypes.c_in
                    fill_bias=[PTR, PTR, L, L, L], fill_mask=[PTR, L, L, L, L, ctypes.c_uint16], gather=[PTR, PTR, L, PTR], scatter=[PTR, PTR, PTR, L, PTR], to_half=[PTR, PTR, L], pre_attn_few=[PTR, ctypes.c_int], route_few=[PTR, ctypes.c_int, PTR, PTR], prep_start=[PTR] + [ctypes.c_int] * 3, prep_reset=[],
                    put_gates=[PTR, ctypes.c_int, ctypes.c_int, ctypes.c_int, PTR], sum16=[PTR, PTR, L], put_scales=[PTR, PTR, ctypes.c_int, PTR], top16=[PTR, L, ctypes.c_int, PTR, PTR], draft_step=[PTR] * 6 + [L, ctypes.c_int, PTR, PTR]).items(): getattr(LIB, fn).argtypes = at; getattr(LIB, fn).restype = None
 LIB.plan.argtypes, LIB.plan.restype = [PTR, PTR, ctypes.c_int, PTR, PTR], ctypes.c_int
-LIB.pack_experts.argtypes, LIB.int4_rows.argtypes = [PTR, PTR, L], [PTR, PTR, L, PTR]
+LIB.pack_experts.argtypes, LIB.int4_rows.argtypes = [PTR, PTR, L], [PTR, PTR, L, L, PTR]
 LIB.draft_rows.argtypes = [PTR, L, L, PTR]
+LIB.int4_pack.argtypes = [PTR, PTR, PTR, L, L, PTR]
 LIB.likely.argtypes, LIB.draft_likely.argtypes = [PTR, L, PTR, L, ctypes.c_int, ctypes.c_int, PTR, PTR], [PTR] * 7 + [ctypes.c_int, ctypes.c_int, PTR, PTR]
 LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
 TAPS = {5: 0, 23: 1, 41: 2}                                                  # visits whose input states the draft model reads; its 4th input is the final norm output
@@ -223,6 +224,9 @@ class Engine:
         toks = list(toks); out = None
         while toks: n = min(len(toks), CHUNK); out = s.forward(toks[:n], len(toks) == n, raw); toks = toks[n:]
         return out
+def attention_scales(get, l):
+    """row scales of layer l's attention matrices, in the GPU engine's order: query, gate, distance, key, value, output. Inputs come divided by 16"""
+    f = lambda n: get(f"{l}.{n}.s")[:, 0].astype(np.float32); return np.concatenate([16 * f("Wq") * get(f"{l}.qs").ravel(), 16 * f("Wg"), 16 * f("Wr") * get(f"{l}.rs").ravel(), 16 * f("Wk"), 16 * f("Wv"), f("Wo")]).astype(np.float32)
 class Draft:
     """The checkpoint's DSpark draft: from the main model's states it guesses the next 7 tokens in one pass, then a small recurrent head links them."""
     P, C, B, K = 1023, 8, 8, 4096                                            # context, states taken in at once, block, tokens the recurrent head chooses from
