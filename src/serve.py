@@ -216,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True; request_queue_size = 16
 def main():
-    p = argparse.ArgumentParser(prog="inkling serve", description=__doc__); p.add_argument("--port", type=int, default=8411); p.add_argument("--ctx", type=int, default=32768, help="context length (32 KB of memory per token)"); p.add_argument("--idle", type=float, default=15, help="minutes without requests before the model leaves memory; 0: never")
+    p = argparse.ArgumentParser(prog="inkling serve", description=__doc__); p.add_argument("--port", type=int, default=8411); p.add_argument("--ctx", type=int, default=32768, help="context length (17 KB of memory per token)"); p.add_argument("--idle", type=float, default=15, help="minutes without requests before the model leaves memory; 0: never")
     p.add_argument("--effort", choices=EFFORT, help="thinking, when the client does not say (default: low with tools, else none)"); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone: slow, at most 8,192 tokens"); a = p.parse_args()
     if a.npu_only: a.ctx = min(a.ctx, 8192)
     if not 1025 <= a.ctx <= 131072: p.error("--ctx must be between 1025 and 131072")

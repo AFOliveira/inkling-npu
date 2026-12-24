@@ -171,19 +171,6 @@ static void top(const uint16_t *h, const float *f, long n, long off, int k, int3
     if (m == k) thr = val[k - 1]; }
 }
 void top16(const uint16_t *x, long n, int k, int32_t *id, float *val) { top(x, 0, n, 0, k, id, val); }
-// one step of the recurrent head: base logits + INT8 table x latent (256), then the k best
-void draft_step(const uint16_t *base, const int8_t *W, const float *s, const float *b, const int32_t *sum, const float *latent, long nv, int k, int32_t *id, float *val) {
-  uint8_t u[256] __attribute__((aligned(32))); for (int i = 0; i < 256; i++) u[i] = (uint8_t)(int)(lrintf(latent[i] * 127) + 128);   // latent is a tanh
-  enum { P = 4 }; int32_t ids[P][64]; float vals[P][64]; long c = (nv / P + 7) & ~7L;
-  _Pragma("omp parallel for schedule(static, 1) num_threads(P)") for (int p = 0; p < P; p++) {
-    long lo = p * c, hi = p == P - 1 ? nv : lo + c; float *col = aligned_alloc(32, ((hi - lo + 15) & ~7L) * 4);
-    for (long r = lo; r < hi; r++) { __m256i a = _mm256_setzero_si256(), d = a; const int8_t *w = W + r * 256;
-      for (int i = 0; i < 256; i += 64) { a = _mm256_dpbusd_avx_epi32(a, _mm256_load_si256((void *)(u + i)), _mm256_loadu_si256((void *)(w + i))); d = _mm256_dpbusd_avx_epi32(d, _mm256_load_si256((void *)(u + i + 32)), _mm256_loadu_si256((void *)(w + i + 32))); }
-      a = _mm256_add_epi32(a, d); __m128i q = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1)); q = _mm_hadd_epi32(q, q); q = _mm_hadd_epi32(q, q);
-      col[r - lo] = _cvtsh_ss(base[r]) + b[r] + (_mm_cvtsi128_si32(q) - 128 * sum[r]) * s[r] / 127; }
-    top(0, col, hi - lo, lo, k, ids[p], vals[p]); free(col); }
-  int at[P] = {0}; for (int i = 0; i < k; i++) { int m = -1; for (int p = 0; p < P; p++) if (at[p] < k && (m < 0 || vals[p][at[p]] > vals[m][at[m]])) m = p; id[i] = ids[m][at[m]]; val[i] = vals[m][at[m]++]; }
-}
 // The recurrent head only has to look at tokens that are likely already: for each of `np` positions the ~k best of base + bias, unordered (k + k/2 at most; a sample
 // of every 16th token sets the limit). Returns their number in cnt
 void likely(const uint16_t *base, long step, const float *b, long nv, int np, int k, int32_t *id, int32_t *cnt) {
@@ -192,7 +179,7 @@ void likely(const uint16_t *base, long step, const float *b, long nv, int np, in
     __m256 thr = _mm256_set1_ps(v[q - 1]); for (long i = 0; i + 8 <= nv && m <= cap - 8; i += 8) for (int h = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((void *)(y + i))), _mm256_loadu_ps(b + i)), thr, _CMP_GE_OQ)); h; h &= h - 1) o[m++] = i + __builtin_ctz(h);
     cnt[p] = m; }
 }
-// draft_step for those tokens only
+// one step of the recurrent head for those tokens: base logits + INT8 table x latent (256), then the k best
 void draft_likely(const uint16_t *base, const int8_t *W, const float *s, const float *b, const int32_t *sum, const float *latent, const int32_t *c, int m, int k, int32_t *id, float *val) {
   uint8_t u[256] __attribute__((aligned(32))); float col[1 << 15]; int32_t at[64]; for (int i = 0; i < 256; i++) u[i] = (uint8_t)(int)(lrintf(latent[i] * 127) + 128);
   for (int j = 0; j < m; j++) { long r = c[j]; const int8_t *w = W + r * 256; if (j + 12 < m) for (int i = 0; i < 256; i += 64) _mm_prefetch((const char *)W + c[j + 12] * 256L + i, _MM_HINT_T0); __m256i a = _mm256_setzero_si256();

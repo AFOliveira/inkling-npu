@@ -1,4 +1,4 @@
-"""Chat with Inkling 2 Mini on this laptop's GPU and NPU.  inkling "question"   |   inkling   (interactive; /reset, /quit)"""
+"""Chat with Inkling 2 Mini on this laptop's GPU.  inkling "question"   |   inkling   (interactive; /reset, /quit)"""
 import os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import argparse, signal, sys, threading, time, numpy as np
 from tokenizers import Tokenizer

@@ -1,4 +1,4 @@
-"""The main model on the laptop's Arc iGPU, the draft model and the output layer on the NPU. Same interface as runtime.Engine."""
+"""The whole model on the laptop's Arc iGPU, the draft model included (draft="npu" puts that one on the NPU). Same interface as runtime.Engine."""
 import runtime as R, ctypes, glob, json, os, sys, time, numpy as np, openvino as ov, graphs as G
 from runtime import H, NV, LAYERS, TAPS, Draft, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
 HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN, MOST = 256, 512, 1280, 32; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
@@ -10,10 +10,10 @@ def library():
         for n in ("libigdgmm.so.12", "libopencl-clang2.so.17", "libigc.so.2", "libigdfcl.so.2"): ctypes.CDLL(glob.glob(DRV + "/root/**/" + n, recursive=True)[0], ctypes.RTLD_GLOBAL)
     L = ctypes.CDLL(HERE + "/libgpu.so"); L.g_msg.restype = ctypes.c_char_p; L.g_alloc.restype = ctypes.c_void_p; L.g_alloc.argtypes = [ctypes.c_size_t, ctypes.c_int]; L.g_init.argtypes = L.g_program.argtypes = [ctypes.c_char_p] * 3; L.g_free.argtypes = [ctypes.c_void_p]; L.g_view.restype = ctypes.c_void_p; L.g_view.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]; L.g_spans.restype = ctypes.POINTER(ctypes.c_uint64); L.g_name.restype = ctypes.c_char_p; L.g_add.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p] + [ctypes.c_long] * 3 + [ctypes.c_int] * 4; L.g_copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]; L.g_times.argtypes = [ctypes.c_char_p, ctypes.c_int]; return L
 def open_engine(path, ctx_len=4096, gpu=True, **k):
-    """GPU + NPU if there is a usable GPU driver, else the NPU alone"""
+    """the GPU if there is a usable driver for it, else the NPU"""
     if gpu:
         try: return GpuEngine(path, ctx_len, **k)
-        except (OSError, RuntimeError) as e: print(f"GPU not available ({str(e)[:200]}), using the NPU alone", file=sys.stderr)
+        except (OSError, RuntimeError) as e: print(f"GPU not available ({str(e)[:200]}), using the NPU", file=sys.stderr)
     return R.Engine(path, ctx_len, **k)
 class GpuDraft(Draft):
     """The draft model on the GPU. On the NPU it takes 13 ms instead of 3: between two drafts the NPU's clock falls to half, and tiny jobs do not keep it up"""
@@ -41,12 +41,13 @@ class GpuDraft(Draft):
     def block(d, last):
         e = d.e; d.x[0] = e.emb[last]; d.u[:2] = d.n, d.junk; d.turn(d.cs, d.n); t = e.ok(e.L.g_submit(d.first, d.last, 8, e.prof)); o = e.head(0, 8, False); e.ok(e.L.g_wait(t)); return e.XH[:8].astype(np.float32) * 16, lambda: (e.ok(e.L.g_wait(o)), e.LG[:, :NV])[1]      # the chain's fixed part is computed while the GPU does the output layer
 class GpuEngine(R.Engine):
-    BATCH, T1, COST, DRAFT, WIDE = MT, .043, (1, 1.3, 1.48, 1.73, 1.87, 2.05, 2.24, 2.35), .22, {9: 2.85, 12: 3.14, 16: 3.56, 24: 4.55, 32: 5.37}      # exp/pmu/m35_cost.py; WIDE: larger batches, for repeated text
+    BATCH, T1, COST, DRAFT, WIDE = MT, .043, (1, 1.26, 1.48, 1.67, 1.82, 1.93, 2.12, 2.22), .24, {9: 2.75, 12: 3.05, 16: 3.33, 24: 4.1, 32: 4.8}      # exp/pmu/m35_cost.py; WIDE: larger batches, for repeated text
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True, opts="", win=WIN, grab=False):
         """win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
         t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.grab = grab; s.prof = 0; s.pool = ThreadPoolExecutor(1)
         o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={MT} -DRR={RR} -DFLOOR=8192 -DNVR={NV + 2} {opts}"; src = open(HERE + "/gpu.cl").read(); import hashlib; s.tag = tag = hashlib.sha1((o + src).encode()).hexdigest()[:12]
-        s.src, s.o, s.blob, s.main = src, o, f"{path}/blobs/gpu_{tag}", 0; s.ok(s.L.g_init(src.encode(), o.encode(), (s.blob + ".bin").encode())); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
+        s.src, s.o, s.blob, s.main = src, o, f"{path}/blobs/gpu_{tag}", 0; s.ok(s.L.g_init(src.encode(), o.encode(), (s.blob + ".bin").encode()))
+        if draft == "npu": s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
         s.draft_table = np.load(path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None; s.load(path); t1 = time.time(); s.build(); s.reset(); kind = {"gpu": GpuDraft, "npu": Draft}.get(draft, GpuDraft); s.draft = kind(s, path + "/draft.npz") if s.draft_table else None; s.finals()
         if verbose: print(f"weights {t1-t0:.1f}s, graphs+buffers {time.time()-t1:.1f}s", file=sys.stderr)
     def ok(s, r):
@@ -210,7 +211,7 @@ class GpuEngine(R.Engine):
         s.head(0, n); return s.LG[:, :NV]
     def check(s, toks):
         t = s.start(toks); n = len(toks); h = s.head(0, min(n, 8), False); s.finish(t, n)
-        if s.draft: s.draft.start(s.feat)                                    # the NPU works while the GPU does the output layer
+        if s.draft: s.draft.start(s.feat)                                    # an NPU draft works while the GPU does the output layer
         s.ok(s.L.g_wait(h))
         for i in range(8, n, 8): s.UL[2] = i; s.head(i, min(n - i, 8))       # the output layer takes 8 at a time
         s.UL[2] = 0; return s.LG[:n, :NV]
