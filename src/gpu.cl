@@ -278,6 +278,15 @@ SG kernel void pick(global const float *RO, global const float *FB, global int *
   if (!l && U[0] == 1) { P[0] = 8; P[1] = P[2] = 0; for (int k = 0; k < 8; k++) { P[8 + 3 * k] = ex[k]; P[9 + 3 * k] = k; P[10 + 3 * k] = 1; P[400 + k] = k; } }      // one token: no need for plan()
 }
 // (token, choice) pairs grouped by expert. P: [0] experts, [1] [2] work counters, [8 + 3e] expert, first pair, pairs; [400..] the pairs
+// the same for large batches by counting: the order of an expert's pairs is left to chance, which changes nothing (whole numbers, and every pair has its own output)
+SG kernel void plan_many(global const int *ID, global int *P, global const int *U, local int *S) {      // S: 128 counts, 128 offsets, 2 x 8 sums
+  int n = U[0] * 8, s = get_sub_group_id(), l = L, me = s * 16 + l, id[2], at[2]; if (s < 8) S[me] = 0; barrier(CLK_LOCAL_MEM_FENCE);
+  for (int h = 0; h < 2; h++) { int j = me + h * (int)get_local_size(0); id[h] = j < n ? ID[j] : -1; if (j < n) at[h] = atomic_inc((local volatile int *)S + id[h]); } barrier(CLK_LOCAL_MEM_FENCE);
+  int v = s < 8 ? S[me] : 0, a = sub_group_reduce_add(v), b = sub_group_reduce_add((int)(v > 0)); if (s < 8 && !l) { S[256 + s] = a; S[264 + s] = b; } barrier(CLK_LOCAL_MEM_FENCE);
+  if (s < 8) { int o = sub_group_scan_exclusive_add(v), u = sub_group_scan_exclusive_add((int)(v > 0)), all = 0; for (int k = 0; k < 8; k++) { int y = S[264 + k]; all += y; if (k < s) { o += S[256 + k]; u += y; } }
+    S[128 + me] = o; if (v) { P[8 + 3 * u] = me; P[9 + 3 * u] = o; P[10 + 3 * u] = v; } if (!me) { P[0] = all; P[1] = P[2] = 0; } }
+  barrier(CLK_LOCAL_MEM_FENCE); for (int h = 0; h < 2; h++) if (id[h] >= 0) P[400 + S[128 + id[h]] + at[h]] = me + h * (int)get_local_size(0);
+}
 SG kernel void plan(global const int *ID, global int *P, global const int *U, local volatile uint *seen) {
   int n = U[0] * 8, s = get_sub_group_id(), me = s * 16 + L; if (!s && L < 4) seen[L] = 0; barrier(CLK_LOCAL_MEM_FENCE);
   int id = me < n ? ID[me] : 999, below = 0, same = 0, before = 0; if (me < n) atomic_or(seen + (id >> 5), 1u << (id & 31)); barrier(CLK_LOCAL_MEM_FENCE);

@@ -1,13 +1,13 @@
-# plan(): groups the (token, choice) pairs by expert by counting, 16 pairs per thread, instead of one thread looping
-c = F["gpu.cl"]; i = c.index("kernel __attribute__((reqd_work_group_size(1, 1, 1))) void plan("); j = c.index("inline int claim(")
-F["gpu.cl"] = c[:i] + r'''SG kernel void plan(global const int *ID, global int *P, global const int *U, local volatile uint *seen) {
-  int n = U[0] * 8, s = get_sub_group_id(), me = s * 16 + L; if (!s && L < 4) seen[L] = 0; barrier(CLK_LOCAL_MEM_FENCE);
-  int id = me < n ? ID[me] : 999, below = 0, same = 0, before = 0; if (me < n) atomic_or(seen + (id >> 5), 1u << (id & 31)); barrier(CLK_LOCAL_MEM_FENCE);
-  LOOP for (int b = 0; b < n; b += 16) { int v = as_int(intel_sub_group_block_read((global const uint *)(ID + b))); if (b + 16 > n) v = b + L < n ? v : 1000;
-    LOOP for (int o = 0; o < 16; o++) { int w = sub_group_broadcast(v, o); below -= -(w < id); int q = w == id; same += q; before += q & (b + o < me); } }
-  int u = 0, all = 0; for (int k = 0; k < 4; k++) { uint m = seen[k]; all += popcount(m); u += popcount(k < id >> 5 ? m : k == id >> 5 ? m & ((1u << (id & 31)) - 1) : 0u); }
-  if (me < n) { P[400 + below + before] = me; if (!before) { P[8 + 3 * u] = id; P[9 + 3 * u] = below; P[10 + 3 * u] = same; } } if (!me) { P[0] = all; P[1] = P[2] = 0; }
+# plan for large batches by counting instead of comparing all pairs; up to 256 tokens (two pairs per work-item)
+cl("SG kernel void plan(", '''// the same for large batches by counting: the order of an expert's pairs is left to chance, which changes nothing (whole numbers, and every pair has its own output)
+SG kernel void plan_many(global const int *ID, global int *P, global const int *U, local int *S) {      // S: 128 counts, 128 offsets, 2 x 8 sums
+  int n = U[0] * 8, s = get_sub_group_id(), l = L, me = s * 16 + l, id[2], at[2]; if (s < 8) S[me] = 0; barrier(CLK_LOCAL_MEM_FENCE);
+  for (int h = 0; h < 2; h++) { int j = me + h * (int)get_local_size(0); id[h] = j < n ? ID[j] : -1; if (j < n) at[h] = atomic_inc((local volatile int *)S + id[h]); } barrier(CLK_LOCAL_MEM_FENCE);
+  int v = s < 8 ? S[me] : 0, a = sub_group_reduce_add(v), b = sub_group_reduce_add((int)(v > 0)); if (s < 8 && !l) { S[256 + s] = a; S[264 + s] = b; } barrier(CLK_LOCAL_MEM_FENCE);
+  if (s < 8) { int o = sub_group_scan_exclusive_add(v), u = sub_group_scan_exclusive_add((int)(v > 0)), all = 0; for (int k = 0; k < 8; k++) { int y = S[264 + k]; all += y; if (k < s) { o += S[256 + k]; u += y; } }
+    S[128 + me] = o; if (v) { P[8 + 3 * u] = me; P[9 + 3 * u] = o; P[10 + 3 * u] = v; } if (!me) { P[0] = all; P[1] = P[2] = 0; } }
+  barrier(CLK_LOCAL_MEM_FENCE); for (int h = 0; h < 2; h++) if (id[h] >= 0) P[400 + S[128 + id[h]] + at[h]] = me + h * (int)get_local_size(0);
 }
-''' + c[j:]
-F["gpu.cl"] = F["gpu.cl"].replace("below -= -(w < id);", "below += w < id;")
-if ONE: py('add("plan", (ID, P, U, loc(128)), 1, 0, 1, lo=2)', 'add("plan", (ID, P, U, loc(4)), 64, 0, 64, lo=2, hi=8); add("plan", (ID, P, U, loc(4)), 512, 0, 512, lo=9)')
+SG kernel void plan(''')
+py('add("plan", (ID, P, U, loc(4)), 512, 0, 512, lo=9, hi=64); add("plan", (ID, P, U, loc(4)), 1024, 0, 1024, lo=65)', 'add("plan_many", (ID, P, U, loc(272)), 512, 0, 512, lo=9, hi=64); add("plan_many", (ID, P, U, loc(272)), 1024, 0, 1024, lo=65)')
+if globals().get("BIGGER"): py("MT, RR, WIN, MOST = 128, 256, 1152, 32", "MT, RR, WIN, MOST = 256, 512, 1280, 32")

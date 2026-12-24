@@ -133,7 +133,7 @@ class GpuEngine(R.Engine):
             add("qkv", (Y, SK, FB, HB, Q, KR, VR, KC, VC, B, U, i(full), i(cap)), 64 * 16, 1, 16); [(s.L.g_use(p), add(k, (Q, KC, VC, B, SK, Y, O, U, i(full), i(cap), loc(n * 400)), n * 16, 8, n * 16, lo=a, hi=b)) for p, k, n, a, b in ((s.main, "attn", 16, 1, 8), (s.big, "attn8", 8, 9, MT))]; s.L.g_use(s.main)
             if s.grab: add("grab", (O, a_(s.seen["o"][v]), i(3072)), 3072 // 8, 1, 16)
             each("out4", (AW, O, AY, U), H // 4 * 16, 1, 16, 8)
-            add("route", (HS, HN, FB, AY, AR, PART, X, XE, GX, GS, U, blk, cfg, i(bound), i(loop), loc(18 * 16)), wide, 1, wide); gates(3, 1); two("router", HV, HB, 4, (X, RO), 128 * 16, 1, 16); add("pick", (RO, FB, ID, WT, P, U), 16, 1, 16); add("plan", (ID, P, U, loc(4)), 64, 0, 64, lo=2, hi=8); add("plan", (ID, P, U, loc(4)), 512, 0, 512, lo=9, hi=64); add("plan", (ID, P, U, loc(4)), 1024, 0, 1024, lo=65)
+            add("route", (HS, HN, FB, AY, AR, PART, X, XE, GX, GS, U, blk, cfg, i(bound), i(loop), loc(18 * 16)), wide, 1, wide); gates(3, 1); two("router", HV, HB, 4, (X, RO), 128 * 16, 1, 16); add("pick", (RO, FB, ID, WT, P, U), 16, 1, 16); add("plan", (ID, P, U, loc(4)), 64, 0, 64, lo=2, hi=8); add("plan_many", (ID, P, U, loc(272)), 512, 0, 512, lo=9, hi=64); add("plan_many", (ID, P, U, loc(272)), 1024, 0, 1024, lo=65)
             if v < 47: fetch(0, 34, v + 1, 0)
             add("up1", (EV, ES, XE, ZE, P), 1024 * 16, 0, 16, 1, v < 47, 1, 1); add("act", (ZE, ZI), 8 * 16, 1, 16, lo=1, hi=1); add("down1", (EV, ES, ZI, YE, P), 1024 * 16, 0, 16, 1, 0, 1, 1)
             for W, a, b, th, up, down, use in ((EV, 2, 8, 1024, "up", "down", s.main), (s.EW[l], 9, MT, 512, "upm", "downm", s.big)):

@@ -52,7 +52,7 @@ def main():
         c, _ = s.accept(); f = c.makefile("rw")
         def say(*x, **k):
             try: f.write(" ".join(map(str, x)) + "\n"); f.flush()
-            except OSError: pass
+            except (OSError, ValueError): pass
         try:
             a = json.loads(f.readline()); name, bn = a[0], a[1] if len(a) > 1 else "src"
             if name == "run": exec(compile(open(a[1]).read(), a[1], "exec"), dict(globals(), print=say, args=a[2:])); f.close(); c.close(); continue
