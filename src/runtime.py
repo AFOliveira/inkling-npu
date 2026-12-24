@@ -20,7 +20,7 @@ LIB.likely.argtypes, LIB.draft_likely.argtypes = [PTR, L, PTR, L, ctypes.c_int, 
 LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
 TAPS = {5: 0, 23: 1, 41: 2}                                                  # visits whose input states the draft model reads; its 4th input is the final norm output
 class Engine:
-    T1, COST, DRAFT, WIDE = .2, (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46), .17, {}              # time for a batch of n tokens, and for a draft, relative to one token (measured)
+    BATCH, T1, COST, DRAFT, WIDE = 128, .2, (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46), .17, {}              # time for a batch of n tokens, and for a draft, relative to one token (measured)
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True):
         t0 = time.time(); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
         s.P0, s.PS, s.PF = 511, 1023, ctx_len - 1; s.n = 0; s.time = dict(attn=0., experts=0., host=0., head=0., steps=0); s.pool = ThreadPoolExecutor(4); s.level = 0; s.trace = s.draft = None; s.ex, s.gw = np.zeros(128, np.int32), np.zeros((128, 8), np.float32)

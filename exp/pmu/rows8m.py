@@ -1,0 +1,9 @@
+# upm: two pieces (8 rows) per read of the inputs. N0: inputs in flight for 8 pairs; ORDER of loads
+cl("SG kernel void upm(", '''#define DOT2(a, u, w, A, B) for (int j = A; j < B; j++) { for (int i = 0; i < 4; i++) DOT(a[i][j], w[i].s0, x[j - A].s0) for (int i = 0; i < 4; i++) DOT(a[i][j], w[i].s1, x[j - A].s1) for (int i = 0; i < 4; i++) DOT(a[i][j], u[i].s0, x[j - A].s2) for (int i = 0; i < 4; i++) DOT(a[i][j], u[i].s1, x[j - A].s3) }
+#define ALSO2(A, B) { uint4 x[B - A]; for (int j = A; j < B; j++) x[j - A] = XU(j); DOT2(a, u, w, A, B) DOT2(b, v, y, A, B) }
+#define ENDS(a, r) for (int j = 0; j < N_; j++) { float z = RF1(XE + (pr[j] >> 3) * XEROW + H) / 16; for (int i = 0; i < 2; i++) { float ga = sub_group_reduce_add(convert_float(a[i][j]) * z) * convert_float(sc[r + i]), up = sub_group_reduce_add(convert_float(a[2 + i][j]) * z) * convert_float(sc[r + i + I]); if (!L) ZE[pr[j] * I + ZAT(r + i)] = ACT(ga, up); } }
+#define UP8N(N, N0, MORE) { enum { N_ = N }; int a[4][N], b[4][N], pr[N]; for (int j = 0; j < N; j++) pr[j] = PAIR(j); ZERO(4, N) for (int i = 0; i < 4; i++) for (int j = 0; j < N; j++) b[i][j] = 0; \\
+  LOOP for (int c = 0; c < 9; c++) { uint2 u[4], w[4], v[4], y[4]; for (int i = 0; i < 4; i++) u[i] = RU2(W + c * 512 + i * 128); for (int i = 0; i < 4; i++) v[i] = RU2(W + PIECE + c * 512 + i * 128); uint4 x[N0]; for (int j = 0; j < N0; j++) x[j] = XU(j); \\
+    UNPACK(4) for (int i = 0; i < 4; i++) { y[i] = v[i] << 4 & 0xF0F0F0F0; v[i] &= 0xF0F0F0F0; } DOT2(a, u, w, 0, N0) DOT2(b, v, y, 0, N0) MORE } ENDS(a, r) ENDS(b, r + 2) }
+SG kernel void upm(''')
+cl("NEXT(1, I / 2, 0) int r = at * 2; global const half *sc = ES + q[0] * 2 * H; EACH(UPN(1, 1, ), UPN(2, 2, ), UPN(4, 4, ), UPN(8, 8, ))", "NEXT(1, I / 4, 0) W += at * PIECE; int r = at * 4; global const half *sc = ES + q[0] * 2 * H; EACH(UP8N(1, 1, ), UP8N(2, 2, ), UP8N(4, 4, ), " + K8 + ")")

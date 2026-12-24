@@ -1,7 +1,7 @@
 """The main model on the laptop's Arc iGPU, the draft model and the output layer on the NPU. Same interface as runtime.Engine."""
 import runtime as R, ctypes, glob, json, os, sys, time, numpy as np, openvino as ov, graphs as G
 from runtime import H, NV, LAYERS, TAPS, Draft, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
-HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN, MOST = 128, 256, 1152, 32; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
+HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN, MOST = 256, 512, 1280, 32; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
 AO, AZ, WZ = 2144 * 4992, 2144 * 4992 + 576 * 6656, 50015 * 4992      # INT4 with a scale per 48 columns: a layer's rows for query, gate, distance, key, value, then its output rows from AO on; the output layer
 def library():
     """Intel's OpenCL driver from driver/ (unpacked, not installed), else whatever the system has"""
@@ -41,7 +41,7 @@ class GpuDraft(Draft):
     def block(d, last):
         e = d.e; d.x[0] = e.emb[last]; d.u[:2] = d.n, d.junk; d.turn(d.cs, d.n); t = e.ok(e.L.g_submit(d.first, d.last, 8, e.prof)); o = e.head(0, 8, False); e.ok(e.L.g_wait(t)); return e.XH[:8].astype(np.float32) * 16, lambda: (e.ok(e.L.g_wait(o)), e.LG[:, :NV])[1]      # the chain's fixed part is computed while the GPU does the output layer
 class GpuEngine(R.Engine):
-    T1, COST, DRAFT, WIDE = .043, (1, 1.3, 1.48, 1.73, 1.87, 2.05, 2.24, 2.35), .22, {9: 2.85, 12: 3.14, 16: 3.56, 24: 4.55, 32: 5.37}      # exp/pmu/m35_cost.py; WIDE: larger batches, for repeated text
+    BATCH, T1, COST, DRAFT, WIDE = MT, .043, (1, 1.3, 1.48, 1.73, 1.87, 2.05, 2.24, 2.35), .22, {9: 2.85, 12: 3.14, 16: 3.56, 24: 4.55, 32: 5.37}      # exp/pmu/m35_cost.py; WIDE: larger batches, for repeated text
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True, opts="", win=WIN, grab=False):
         """win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
         t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.grab = grab; s.prof = 0; s.pool = ThreadPoolExecutor(1)

@@ -119,10 +119,10 @@ class Model:
         e.rewind(live); s.toks = s.toks[:e.n]; return e.n
     def read(s, ids, stops, alive):
         """run the tokens that are not in the caches yet; returns the logits after the last one"""
-        e = s.e; size = 128; stops = sorted(p for p in stops if p > e.n) + [len(ids)]; y = None
+        e = s.e; size = e.BATCH; stops = sorted(p for p in stops if p > e.n) + [len(ids)]; y = None
         while e.n < len(ids):
-            alive(); p = next(p for p in stops if p > e.n); n = min(size, p - e.n); y = e.forward(ids[e.n:e.n + n].tolist(), e.n + n == len(ids), raw=True); s.toks = ids[:e.n]
-            if e.n in stops[:-1] or e.n % 256 == 0: e.mark()
+            alive(); p = next(p for p in stops if p > e.n); n = min(size - e.n % size, p - e.n); y = e.forward(ids[e.n:e.n + n].tolist(), e.n + n == len(ids), raw=True); s.toks = ids[:e.n]
+            if e.n in stops[:-1] or e.n % 256 == 0: e.mark()      # pieces end at multiples of their size, so that this happens
             if e.n == stops[0] and len(stops) > 2: s.store(e.n)                 # the instructions: every conversation starts with them
         return y
     def answer(s, ids, head, R, tools, effort, must, temp, top_p, limit, alive):
