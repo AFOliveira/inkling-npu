@@ -9,6 +9,16 @@ def rd(f):
     try: return open(f).read().strip()
     except OSError: return ""
 def temp(): return max([int(rd(f)) for f in glob.glob("/sys/class/thermal/thermal_zone*/temp") if rd(f).isdigit()] or [0]) // 1000
+lib = gpu.library
+class Shared:
+    """the library with one uncached view per block of weights, shared by all versions: with new ones for every version, the 6th ran at half speed"""
+    def __init__(s, L): s.__dict__.update(L=L, v={})
+    def __getattr__(s, k): return getattr(s.L, k)
+    def g_view(s, p, n, how):
+        k = getattr(p, "value", p), n, how
+        if k not in s.v: s.v[k] = s.L.g_view(p, n, how)
+        return s.v[k]
+one = Shared(lib()); gpu.library = lambda: one
 base = gpu.GpuEngine("models/i4cw", 1024, draft=False); z = np.load("cache/trace.npz"); ids, ref = z["ids"].tolist(), z["logits"]; pc = time.perf_counter; made = {}
 def load(name):
     """an engine that shares the weights of `base` but has its own kernels, commands and small buffers"""
@@ -16,13 +26,13 @@ def load(name):
     if not os.path.isdir(d): raise SystemError(f"no folder {d}")
     src, py = open(pick("gpu.cl")).read(), pick("gpu.py"); key = hashlib.sha1((src + open(py).read() + rd(d + "/opts")).encode()).hexdigest()[:12]
     if key in made: made[key] = made.pop(key); return made[key]                # the one just used is thrown out last
-    while len(made) >= 3: old = made.pop(next(k for k in made)); [base.L.g_free(p) for p in old.mine]
+    while len(made) >= 3: old = made.pop(next(k for k in made)); base.L.g_drop(*old.cmds); [base.L.g_free(p) for p in old.mine]
     sp = importlib.util.spec_from_file_location("gpu_" + key, py); m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); e = copy.copy(base); e.__class__ = m.GpuEngine; e.mine = []; al = base.L.g_alloc
     o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={m.MT} -DRR={m.RR} -DFLOOR=8192 {rd(d + '/opts')}"; t = pc(); e.ok(e.L.g_program(src.encode(), o.encode(), f"{D}/out/k_{key}.bin".encode())); buf = m.GpuEngine.buf
     def track(shape, t=np.float32, host=True): r = buf(e, shape, t, host); e.mine.append(r.ctypes.data if host else r); return r
     e.buf = track
     if hasattr(m.GpuEngine, "prepare"): e.prepare()
-    e.build(); e.reset(); e.key = key; made[key] = e; return e
+    n0 = e.L.g_count(); e.build(); getattr(e, "finals", lambda: 0)(); e.reset(); e.key = key; e.cmds = (n0, e.L.g_count()); made[key] = e; return e
 def fill(e, n=60): e.reset(); e.prefill(ids[:n]); e.check(ids[n:n + 8]); e.check(ids[n:n + 1])
 ls = lambda x: (lambda y: y - np.logaddexp.reduce(y))(np.tanh(x.astype(np.float64) / 30) * 30)
 def compare(a, b, say, reps={1: 60, 4: 20, 8: 14, 64: 3}):
@@ -49,7 +59,7 @@ def main():
             if name == "quit": f.close(); c.close(); os._exit(0)
             A, B = load(bn), load(name)
             assert A is not B, 'same files give the same engine: change a comment to get a control'
-            r = compare(A, B, say); N = sum(1 for _ in open(LOG)) + 1 if os.path.exists(LOG) else 1; r = dict(test=N, at=time.strftime("%m-%d %H:%M:%S"), name=name, base=bn, key=B.key, **r); open(LOG, "a").write(json.dumps(r) + "\n")
+            r = compare(A, B, say); assert r['ms']['1'][0] < 65, f"bench is in its slow state (T=1 {r['ms']['1'][0]} ms): restart it"; N = sum(1 for _ in open(LOG)) + 1 if os.path.exists(LOG) else 1; r = dict(test=N, at=time.strftime("%m-%d %H:%M:%S"), name=name, base=bn, key=B.key, **r); open(LOG, "a").write(json.dumps(r) + "\n")
             say(f"#{N} {name} against {bn}: " + "  ".join(f"T={n} {v[0]:.1f}->{v[1]:.1f} ms ({v[2]:+.1f}% ±{v[3]})" for n, v in r["ms"].items()) + f"  logits {'identical' if r['same'] else 'differ by %.3f, KL %.5f' % (r['diff'], r['kl'])}  {r['mhz']} MHz {r['temp']}C")
         except Exception: say(traceback.format_exc()[-1800:])
         try: f.close(); c.close()

@@ -103,7 +103,10 @@ class GpuEngine(R.Engine):
         def I4(*v): a = np.array((*v, 0, 0, 0, 0)[:4], np.int32); keep.append(a); return ("4", a_(a))
         def add(name, args, gx, gy, lx, per=1, par=0, lo=1, hi=MT):
             args = [x if isinstance(x, tuple) else ("p", x) for x in args]; v = np.array([x[1] for x in args], np.uint64); return s.ok(s.L.g_add(name.encode(), "".join(x[0] for x in args).encode(), a_(v), gx, gy, lx, per, par, lo, hi))
-        i = lambda x: ("i", int(x) % (1 << 64)); loc = lambda n: ("l", 4 * n); add("start", (a_(s.IN), HS, HN, loc(18 * 8)), wide, 1, wide)
+        def each(name, *a, **k):                                             # one kernel per batch size up to 8
+            for n, lo, hi in ((1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (6, 5, 6), (8, 7, 8)): add(f"{name}_{n}", *a, **k, lo=lo, hi=hi)
+            return add(name, *a, **k, lo=9)
+        s.each = each; i = lambda x: ("i", int(x) % (1 << 64)); loc = lambda n: ("l", 4 * n); add("start", (a_(s.IN), HS, HN, loc(18 * 8)), wide, 1, wide)
         def past(p, n):
             """p seen past the GPU cache. Weights are read once per batch, so in the cache they only push out what the next kernels need: their code and the states"""
             assert n >= 4 << 20, "the driver takes small blocks from a pool, and a view of one shows the start of the pool"; v = s.L.g_view(p, n, 1); assert v, s.L.g_msg().decode(); return ("m", v)
@@ -124,12 +127,13 @@ class GpuEngine(R.Engine):
             def fetch(what, n, v, par): add("fetch", (HN, s.FB[LAYERS[v]], HB, KC, VC, U, *plan[v], i(cap), i(what), P), n * 16, 1, 16, par=par)      # small data for the next kernels, while a big one runs
             if v == 0: fetch(0, 34, 0, 1)
             c = add("pre", (HN, FB, X, GX, GS, blk, cfg, i(full), i(loop), loc(18 * 8)), wide, 3 if multi else 1, wide); gates(0, 3)
-            fetch(1, 132, v, 0); add("rows4", (AW, X, Y, U, i(multi)), 1888 * 16, 1, 16, 8, 1); add("rows8", (AW, AS, X, Y, U, i(H), i(8576), i(multi), i(AV - 7552 * H), i(7552)), 256 * 16, 1, 16, 8, 1); two("rows16", HV, HB, 4, (X, SK), (88 if full else 24) * 16, 1, 16, par=1)
-            add("qkv", (Y, SK, FB, HB, Q, KR, VR, KC, VC, B, U, i(full), i(cap)), 64 * 16, 1, 16); [add("attn", (Q, KC, VC, B, SK, Y, O, U, i(full), i(cap), loc(n * 400)), n * 16, 8, n * 16, lo=a, hi=b) for n, a, b in ((16, 1, 4), (8, 5, MT))]
-            add("rows8", (AW, AS + 8576 * 4, O, AY, U, i(3072), i(H), i(0), i(AO), i(0)), H // 4 * 16, 1, 16, 8)
+            fetch(1, 132, v, 0); each("rows4", (AW, X, Y, U, i(multi)), 1888 * 16, 1, 16, 8, 1); each("rows8", (AW, AS, X, Y, U, i(H), i(8576), i(multi), i(AV - 7552 * H), i(7552)), 256 * 16, 1, 16, 8, 1); two("rows16", HV, HB, 4, (X, SK), (88 if full else 24) * 16, 1, 16, par=1)
+            add("qkv", (Y, SK, FB, HB, Q, KR, VR, KC, VC, B, U, i(full), i(cap)), 64 * 16, 1, 16); [add("attn" if n == 16 else "attn8", (Q, KC, VC, B, SK, Y, O, U, i(full), i(cap), loc(n * 400)), n * 16, 8, n * 16, lo=a, hi=b) for n, a, b in ((16, 1, 4), (8, 5, MT))]
+            each("rows8", (AW, AS + 8576 * 4, O, AY, U, i(3072), i(H), i(0), i(AO), i(0)), H // 4 * 16, 1, 16, 8)
             add("route", (HS, HN, FB, AY, AR, PART, X, XE, GX, GS, U, blk, cfg, i(bound), i(loop), loc(18 * 8)), wide, 1, wide); gates(3, 1); two("router", HV, HB, 4, (X, RO), 128 * 16, 1, 16); add("pick", (RO, FB, ID, WT, P, U), 16, 1, 16); add("plan", (ID, P, U, loc(4)), 64, 0, 64, lo=2, hi=8); add("plan", (ID, P, U, loc(4)), 512, 0, 512, lo=9)
             if v < 47: fetch(0, 34, v + 1, 0)
-            for W, a, b in ((EV, 1, 8), (s.EW[l], 9, MT)): add("up", (W, ES, XE, ZE, P), 1024 * 16, 0, 16, 1, v < 47, a, b); add("down", (W, ES, ZE, YE, P), 1024 * 16, 0, 16, 1, 0, a, b)
+            add("up1", (EV, ES, XE, ZE, P), 1024 * 16, 0, 16, 1, v < 47, 1, 1); add("down1", (EV, ES, ZE, YE, P), 1024 * 16, 0, 16, 1, 0, 1, 1)
+            for W, a, b in ((EV, 2, 8), (s.EW[l], 9, MT)): add("up", (W, ES, XE, ZE, P), 1024 * 16, 0, 16, 1, v < 47, a, b); add("down", (W, ES, ZE, YE, P), 1024 * 16, 0, 16, 1, 0, a, b)
             e = add("merge", (YE, WT, FB, MR, PART, HS, HN, U, i(v + 1), loc(18 * 8)), wide, 1, wide); s.vis.append((c, e + 1))
         t = {b: a for a, b in TAPS.items()}; s.end = add("finish", (HS, HN, s.FB[24], a_(s.FE), a_(s.XH), I4(*bl), I4(len(bl), 48), I4(t[0], t[1], t[2]), loc(18 * 8)), wide, 1, wide) + 1; s.add, s.spare, s.view = add, (X, Y, AY, PART), past
     def finals(s):

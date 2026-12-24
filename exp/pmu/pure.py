@@ -1,0 +1,8 @@
+# `up` reduced to reading, inside the real frame; then pieces back, one by one
+import re; c = F["gpu.cl"]; i = c.index("SG kernel void up("); j = c.index("\n}\n", i) + 3
+R = "uint a = 0; LOOP for (int k = 0; k < 36; k += 4) for (int i = 0; i < 4; i++) { uint2 v = intel_sub_group_block_read2((global const uint *)(W + (k + i) * 128)); a ^= v.x ^ v.y; } z ^= a;"
+RU = R.replace("LOOP for", "for")
+body = {"p1": "NEXT(1, I / 2, 0) " + R, "p2": "NEXTQ(1, I / 2, 0) " + R, "p3": "int c = claim(P + 1), e = c / 576; if (e >= ne) { if (z == 0x12345678) P[399] = 1; return; } global const uchar *W = EW + (long)P[8 + 3 * e] * EXPERT + c % 576 * PIECE; " + R,
+  "p4": "int c = claim(P + 1), e = c / 576; if (e >= ne) { if (z == 0x12345678) P[399] = 1; return; } global const uchar *W = EW + (long)P[8 + 3 * e] * EXPERT + c % 576 * PIECE; " + RU,
+  "p5": "NEXT(1, I / 2, 0) " + R + " if (z == 0x12345678) for (int k = 0; k < q[2]; k += 4) switch (min(4, q[2] - k)) { case 1: UPN(1) break; case 2: UPN(2) break; case 3: UPN(3) break; default: UPN(4) }"}[K]
+F["gpu.cl"] = c[:i] + "#define NEXTQ(counter, per, base) int c = claim(P + counter), e = c / (per), at = c % (per); if (e >= ne) { if (z == 0x12345678) P[399] = 1; return; } int q[3] = {P[8 + 3 * e], P[9 + 3 * e], P[10 + 3 * e]}; global const uchar *W = EW + (long)q[0] * EXPERT + base + at * PIECE;\nSG kernel void up(global const uchar *EW, global const half *ES, global const half *XE, global half *ZE, global int *P) {\n  int ne = P[0]; uint z = 0; for (;;) { " + body.replace("UPN(", "UPN(").replace("int r = at * 2", "") .replace("NEXT(1, I / 2, 0) ", "NEXT(1, I / 2, 0) int r = at * 2; global const half *sc = ES + q[0] * 2 * H; " if K == "p5" else "NEXT(1, I / 2, 0) ") + " }\n}\n" + c[j:]

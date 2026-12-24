@@ -73,6 +73,7 @@ int g_wait(int h) {
   if (sub[h].profile) for (int i = sub[h].a; i < sub[h].b; i++) { int T = sub[h].T; if (T < cmds[i].lo || T > cmds[i].hi || cmds[i].off) { span[2 * i] = 0; continue; } cl_ulong s, t; clWaitForEvents(1, ev + i); clGetEventProfilingInfo(ev[i], CL_PROFILING_COMMAND_START, 8, &s, 0); clGetEventProfilingInfo(ev[i], CL_PROFILING_COMMAND_END, 8, &t, 0); ms[cmds[i].name] += (t - s) / 1e6; span[2 * i] = s; span[2 * i + 1] = t; clReleaseEvent(ev[i]); }
   return 0;
 }
+void g_drop(int a, int b) { for (int i = a; i < b; i++) if (cmds[i].k) { clReleaseKernel(cmds[i].k); cmds[i].k = 0; } }      // commands that will not run again
 int g_run(int a, int b, int T, int profile) { int h = g_submit(a, b, T, profile); return h < 0 ? h : g_wait(h); }
 const cl_ulong *g_spans(void) { return span; }                       // start and end of every command of the last profiled run, ns; start 0: did not run
 const char *g_name(int i) { return names[cmds[i].name]; }

@@ -1,0 +1,1 @@
+cl("#define MADI(lo, hi, x, a) (a + convert_float(hsum8((half8)(lo, hi) * (half8)(x.s0246, x.s1357))))", "#define MADI(lo, hi, x, a) (a + convert_float(dot8((half8)(lo, hi), (half8)(x.s0246, x.s1357))))")
