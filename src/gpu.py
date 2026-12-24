@@ -119,7 +119,7 @@ class GpuEngine(R.Engine):
         for v, l in enumerate(LAYERS):
             full, bound, loop = l % 6 == 5, l % 6 == 0, 18 <= v < 42; multi = full or loop; blk, cfg = plan[v]; cap = s.PF + 1 if full else s.win
             FB, HB, ES = s.FB[l], s.HB[l], s.ES[l]; AW, HV, EV = past(s.AW[l], AZ), past(HB, (1240 * H + 16384) * 2), past(s.EW[l], 128 * ESZ)
-            KR, VR, AR, MR, KC, VC = D(RR, 1024, t=h2), D(RR, 1024, t=h2), D(RR, H, t=h2), D(RR, H, t=h2), D(8, cap, 128, t=h2), D(8, cap, 128, t=h2); s.kv.append((KC, VC, cap, full)); s.past += [(KR, 2048), (VR, 2048), (AR, 2 * H), (MR, 2 * H)]
+            KR, VR, AR, MR, KC, VC = D(RR, 1024, t=h2), D(RR, 1024, t=h2), D(RR, H, t=h2), D(RR, H, t=h2), D(8, cap // 16, 2112, t=np.uint8), D(8, cap // 16, 2112, t=np.uint8); s.kv.append((KC, VC, cap, full)); s.past += [(KR, 2048), (VR, 2048), (AR, 2 * H), (MR, 2 * H)]
             def two(name, A, B, few, args, *shape, par=0): return add(name, (A, *args), *shape, 1, par, 1, few), add(name, (B, *args), *shape, 1, par, few + 1, MT)      # few tokens: past the cache; many share the weights: through it
             def gates(i0, n):
                 if loop: add("gate_down", (HV, GX, GS, GZ, i(i0), i(n)), 64 * 16, n, 16, 1, 0, 1, 4); add("gate_down", (HB, GX, GS, GZ, i(i0), i(n)), 64 * 16, n, 16, 1, 0, 5, 8); s.L.g_use(s.big); add("gate_down4", (HB, GX, GS, GZ, i(i0), i(n)), 16 * 16, n, 16, 4, 0, 9, MT); s.L.g_use(s.main); add("gate_up", (HV, GX, GZ, i(i0), i(n)), 144 * 16, n, 16, 1, 0, 1, 4); add("gate_up", (HB, GX, GZ, i(i0), i(n)), 144 * 16, n, 16, 1, 0, 5, 8); s.L.g_use(s.big); add("gate_up4", (HB, GX, GZ, i(i0), i(n)), 144 * 16, n, 16, 4, 0, 9, MT); s.L.g_use(s.main); add("gate_norm", (FB, GX, XI, X, XE, i(i0), i(n), i(full), loc(18 * 16)), wide, n, wide)
@@ -181,7 +181,7 @@ class GpuEngine(R.Engine):
             for X in (K, V):
                 for h in range(8):
                     for u, v in runs:
-                        if v > u: yield X + (h * cap + u % c * 16) * 256, (v - u) * 4096
+                        if v > u: yield X + (h * c + u % c) * 2112, (v - u) * 2112
     def save(s, f, p):
         """the state after p tokens (a marked position) into an open file"""
         a, ctx = s.marks[p]; f.write(a.data); b = np.empty(1 << 26, np.uint8); o = 0
