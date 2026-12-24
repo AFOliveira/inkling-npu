@@ -1,4 +1,5 @@
 // Host side of a layer visit: residual mixing, loop gates, norms, short convolutions and routing, in fp32. Everything with big matrices runs on the NPU.
+// At the end: weights repacked for the GPU.
 #include <immintrin.h>
 #include <math.h>
 #include <stdint.h>
@@ -182,4 +183,23 @@ void draft_step(const uint16_t *base, const int8_t *W, const float *s, const flo
       col[r - lo] = _cvtsh_ss(base[r]) + b[r] + (_mm_cvtsi128_si32(q) - 128 * sum[r]) * s[r] / 127; }
     top(0, col, hi - lo, lo, k, ids[p], vals[p]); free(col); }
   int at[P] = {0}; for (int i = 0; i < k; i++) { int m = -1; for (int p = 0; p < P; p++) if (at[p] < k && (m < 0 || vals[p][at[p]] > vals[m][at[m]])) m = p; id[i] = ids[m][at[m]]; val[i] = vals[m][at[m]++]; }
+}
+// ---- weights in the order in which the GPU kernels read them
+// n experts of 3,981,312 bytes: gate rows, up rows (1,152 bytes each), down rows (576). Pieces of 4,608 bytes, one per claim of a thread: 2 gate + 2 up rows,
+// 128 bytes of each in turn; then 8 down rows, 64 bytes of each in turn
+void pack_experts(const uint8_t *e, uint8_t *o, long n) {
+  for (long x = 0; x < n; x++, e += 3981312) {
+    for (int r = 0; r < 1152; r += 2) for (int c = 0; c < 9; c++) for (int i = 0; i < 4; i++, o += 128) memcpy(o, e + (r + (i & 1) + (i >> 1) * 1152L) * 1152 + c * 128, 128);
+    for (int r = 0; r < H; r += 8) for (int c = 0; c < 9; c++) for (int i = 0; i < 8; i++, o += 64) memcpy(o, e + 2654208 + (r + i) * 576L + c * 64, 64); }
+}
+// INT8 rows of H columns -> INT4 with one fp16 scale per 48 columns: per 4 rows 4 x 1,152 bytes, then 4 x 3 x 16 scales. A scale belongs to lane l of the 16 GPU
+// lanes over 3 blocks of 256 columns; a block's low nibbles are its first 128 columns, the high ones the rest. Best of 12 scales by squared error
+void int4_rows(const int8_t *w, const float *sc, long rows, uint8_t *out) {
+#pragma omp parallel for num_threads(12)
+  for (long r = 0; r < rows; r++) { uint8_t *p = out + r / 4 * 4992, *o = p + (r & 3) * 1152; uint16_t *s = (uint16_t *)(p + 4608) + (r & 3) * 48; const int8_t *x = w + r * H; memset(o, 0, 1152);
+    for (int m = 0; m < 3; m++) for (int l = 0; l < 16; l++) { int c[48], n = 0, top = 1; for (int b = 0; b < 3; b++) for (int h = 0; h < 2; h++) for (int k = 0; k < 8; k++) c[n++] = (m * 3 + b) * 256 + h * 128 + k * 16 + l;
+      for (int i = 0; i < 48; i++) { int a = abs(x[c[i]]); if (a > top) top = a; }
+      float best = 1e30f, z = 1; for (int k = 0; k < 12; k++) { float t = top / 7.5f * (1 - .05f * k), q = 1 / t, e = 0; for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] * q); v = v < -8 ? -8 : v > 7 ? 7 : v; float d = v * t - x[c[i]]; e += d * d; } if (e < best) { best = e; z = t; } }
+      s[m * 16 + l] = _cvtss_sh(z * sc[r] / 16, 0);                    // the kernel sees nibbles in the high half of a byte, times 16
+      for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] / z); int q = v < -8 ? -8 : v > 7 ? 7 : (int)v; o[c[i] / 256 * 128 + c[i] % 128] |= (q & 15) << (c[i] & 128 ? 4 : 0); } } }
 }

@@ -1,0 +1,5 @@
+#define F8(x) convert_float8(x)
+// prefetch 1 KB per call: each of the 16 lanes asks for one cache line. Asking for everything first lets the waits overlap (Intel's GPU optimization guide, "Prefetch")
+enum LSC_LDCC { LSC_LDCC_DEFAULT, LSC_LDCC_L1UC_L3UC, LSC_LDCC_L1UC_L3C, LSC_LDCC_L1C_L3UC, LSC_LDCC_L1C_L3C, LSC_LDCC_L1S_L3UC, LSC_LDCC_L1S_L3C, LSC_LDCC_L1IAR_L3C };
+void __builtin_IB_lsc_prefetch_global_ulong8(const __global ulong8 *base, int off, enum LSC_LDCC cache);
+inline void ahead(global const void *p, int kb) { for (int i = 0; i < kb; i++) __builtin_IB_lsc_prefetch_global_ulong8((const global ulong8 *)p + i * 16 + get_sub_group_local_id(), 0, PFC); }
