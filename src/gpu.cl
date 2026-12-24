@@ -53,6 +53,7 @@ inline float th(float x) { return 1 - 2 / (1 + native_exp(2 * x)); }
 // Sums in fp16 are exact enough next to 4-bit weights, but only repeatable if every kernel adds in the same order: one chain through all columns
 inline half chain(half8 a, half8 b, half s) { s = fma(a.s0, b.s0, s); s = fma(a.s1, b.s1, s); s = fma(a.s2, b.s2, s); s = fma(a.s3, b.s3, s); s = fma(a.s4, b.s4, s); s = fma(a.s5, b.s5, s); s = fma(a.s6, b.s6, s); return fma(a.s7, b.s7, s); }
 #define TOTAL(a) sub_group_reduce_add(convert_float(a))
+#define ZR(q, e) (float8)(sub_group_broadcast(z.s##q, e), sub_group_broadcast(z.s##q, e + 1), sub_group_broadcast(z.s##q, e + 2), sub_group_broadcast(z.s##q, e + 3), sub_group_broadcast(z.s##q, e + 4), sub_group_broadcast(z.s##q, e + 5), sub_group_broadcast(z.s##q, e + 6), sub_group_broadcast(z.s##q, e + 7))
 inline float sum8(float8 v) { float4 a = v.lo + v.hi; float2 b = a.lo + a.hi; return b.x + b.y; }
 inline half hsum8(half8 v) { half4 a = v.lo + v.hi; half2 b = a.lo + a.hi; return b.x + b.y; }
 inline half dot8(half8 a, half8 b) { half s = a.s0 * b.s0; s = fma(a.s1, b.s1, s); s = fma(a.s2, b.s2, s); s = fma(a.s3, b.s3, s); s = fma(a.s4, b.s4, s); s = fma(a.s5, b.s5, s); s = fma(a.s6, b.s6, s); return fma(a.s7, b.s7, s); }
@@ -89,11 +90,30 @@ inline void experts_input(local float *S, global half *X, global char *XE, int t
 // spread over all cores, 16 columns per thread: a single work group sits on one core and reads at only 14 GB/s
 SG kernel void gate_up(global const half *HB, global float *GX, global const float *GZ, int i0, int ni) {
   int b = get_group_id(0), i = i0 + get_group_id(1) % ni, t = get_group_id(1) / ni; global const half *w = HB + FG + i * 128 * H + b * 1024; float4 z = as_float4(intel_sub_group_block_read4((global const uint *)(GZ + (i * MT + t) * 64))); float f = 0, g = 0;
-#define ZR(q, e) (float8)(sub_group_broadcast(z.s##q, e), sub_group_broadcast(z.s##q, e + 1), sub_group_broadcast(z.s##q, e + 2), sub_group_broadcast(z.s##q, e + 3), sub_group_broadcast(z.s##q, e + 4), sub_group_broadcast(z.s##q, e + 5), sub_group_broadcast(z.s##q, e + 6), sub_group_broadcast(z.s##q, e + 7))
 #define UP(q, e) { float8 y = ZR(q, e); f += sum8(F8(RH8(w + (q * 16 + e) * 16)) * y); g += sum8(F8(RH8(w + 64 * H + (q * 16 + e) * 16)) * y); }
   UP(0, 0) UP(0, 8) UP(1, 0) UP(1, 8) UP(2, 0) UP(2, 8) UP(3, 0) UP(3, 8)
   global float *x = GX + (i * MT + t) * 2 * H + b * 16; intel_sub_group_block_write((global uint *)x, as_uint((1 - th(f)) * RF1(x) + th(g) * RF1(x + H)));
 }
+#endif
+#ifdef BIG
+// the same for large batches, four rows for four tokens per thread: the inputs of 128 tokens do not fit in the cache together, so read them a quarter as often. Same order of sums
+#define ALL(i, n) __attribute__((opencl_unroll_hint(n))) for (int i = 0; i < n; i++)
+SG kernel void gate_down4(global const half *HB, global const float *GX, global const float *GS, global float *GZ, int i0, int ni) {
+  int r = get_group_id(0) * 4, i = i0 + get_group_id(1) % ni, t = get_group_id(1) / ni * 4; float o[2][16];
+  ALL(h, 2) { global const half *d = HB + DOWN + ((i * 64 + r) * 2 + h) * H; global const float *x = GX + ((i * MT + t) * 2 + h) * H; float a[16]; ALL(k, 16) a[k] = 0;
+    LOOP for (int c = 0; c < H; c += 256) { float p[16]; { half8 u[4]; float8 v[4]; ALL(k, 4) u[k] = RH8(d + k * 2 * H + c); ALL(k, 4) v[k] = RF8(x + k * 2 * H + c); ALL(k, 16) p[k] = sum8(F8(u[k >> 2]) * v[k & 3]); }
+      { half8 u[4]; float8 v[4]; ALL(k, 4) u[k] = RH8(d + k * 2 * H + c + 128); ALL(k, 4) v[k] = RF8(x + k * 2 * H + c + 128); ALL(k, 16) a[k] += p[k] + sum8(F8(u[k >> 2]) * v[k & 3]); } }
+    ALL(k, 16) o[h][k] = a[k]; }
+  ALL(k, 16) { int j = i * MT + t + (k & 3); float a = sub_group_reduce_add(o[0][k] * GS[j * 2] + o[1][k] * GS[j * 2 + 1]); if (!L) GZ[j * 64 + r + (k >> 2)] = a; }
+}
+SG kernel void gate_up4(global const half *HB, global float *GX, global const float *GZ, int i0, int ni) {
+  int b = get_group_id(0), i = i0 + get_group_id(1) % ni, t = get_group_id(1) / ni * 4; global const half *w = HB + FG + i * 128 * H + b * 1024; float4 z4[4]; float f[4] = {0, 0, 0, 0}, g[4] = {0, 0, 0, 0}; ALL(k, 4) z4[k] = as_float4(intel_sub_group_block_read4((global const uint *)(GZ + (i * MT + t + k) * 64)));
+#define UP4(q, e) { float8 u = F8(RH8(w + (q * 16 + e) * 16)), v = F8(RH8(w + 64 * H + (q * 16 + e) * 16)); ALL(k, 4) { float4 z = z4[k]; float8 y = ZR(q, e); f[k] += sum8(u * y); g[k] += sum8(v * y); } }
+  UP4(0, 0) UP4(0, 8) UP4(1, 0) UP4(1, 8) UP4(2, 0) UP4(2, 8) UP4(3, 0) UP4(3, 8)
+  ALL(k, 4) { global float *x = GX + (i * MT + t + k) * 2 * H + b * 16; intel_sub_group_block_write((global uint *)x, as_uint((1 - th(f[k])) * RF1(x) + th(g[k]) * RF1(x + H))); }
+}
+#endif
+#ifndef BIG
 SG kernel void gate_norm(global const float *FB, global const float *GX, global char *XI, global half *X, global char *XE, int i0, int ni, int full, local float *S) {
   int i = i0 + get_group_id(1) % ni, t = get_group_id(1) / ni, s = get_sub_group_id(); float8 x = RF8(GX + (i * MT + t) * 2 * H + s * 128); float a[1] = {sum8(x * x)}; wsum(S, a, 1); x *= inv(a[0]) * RF8(FB + (i == 3 ? MLP_NORM : IN_NORM + (full ? i : 0) * H) + s * 128);
   if (i == 3) experts_input(S, X, XE, t, s, x); else rows_input(S, X + (i * MT + t) * H, XI + (i * MT + t) * XIROW, s, x / XS);
