@@ -14,6 +14,8 @@ for fn, at in dict(normalize=[PTR] * 2, pre_attn=[PTR, ctypes.c_int, ctypes.c_in
                    put_gates=[PTR, ctypes.c_int, ctypes.c_int, ctypes.c_int, PTR], sum16=[PTR, PTR, L], put_scales=[PTR, PTR, ctypes.c_int, PTR], top16=[PTR, L, ctypes.c_int, PTR, PTR], draft_step=[PTR] * 6 + [L, ctypes.c_int, PTR, PTR]).items(): getattr(LIB, fn).argtypes = at; getattr(LIB, fn).restype = None
 LIB.plan.argtypes, LIB.plan.restype = [PTR, PTR, ctypes.c_int, PTR, PTR], ctypes.c_int
 LIB.pack_experts.argtypes, LIB.int4_rows.argtypes = [PTR, PTR, L], [PTR, PTR, L, PTR]
+LIB.draft_rows.argtypes = [PTR, L, L, PTR]
+LIB.likely.argtypes, LIB.draft_likely.argtypes = [PTR, L, PTR, L, ctypes.c_int, ctypes.c_int, PTR, PTR], [PTR] * 7 + [ctypes.c_int, ctypes.c_int, PTR, PTR]
 LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
 TAPS = {5: 0, 23: 1, 41: 2}                                                  # visits whose input states the draft model reads; its 4th input is the final norm output
 class Engine:
@@ -174,7 +176,6 @@ class Engine:
         """run up to 8 tokens without keeping them; returns their raw logits. commit(k) then keeps the first k."""
         s.run(toks); t = time.perf_counter(); r, x, y = s.head8[0]; x[:len(toks)] = s.feat[:, 3]; r.infer(); s.time["head"] += time.perf_counter() - t; return y[:len(toks)]
     def output(s, x): r, hx, y = s.head8[1]; hx[:] = x; r.infer(); return y     # output layer for the draft model
-    def link(s, d, y, i, lat, ids, val): LIB.draft_step(ptr(y[i]), ptr(d.w2), ptr(d.w2s), ptr(d.w2b), ptr(d.w2n), ptr(lat), NV, 64, ptr(ids), ptr(val))     # best 64 for guess i
     def run(s, toks):
         n = len(toks); T = next(T for T in (1, *FEW, CHUNK) if n <= T); S = s.stage[T]; pos, tm, pc = s.n, s.time, time.perf_counter; t0 = pc(); assert pos + n <= s.PF + 1, "context full"
         LIB.prep_reset(); win = s.windows(pos, T); s.now = (S, n, win); few = T in FEW
@@ -224,15 +225,18 @@ class Engine:
         return out
 class Draft:
     """The checkpoint's DSpark draft: from the main model's states it guesses the next 7 tokens in one pass, then a small recurrent head links them."""
-    P, C, B = 1023, 8, 8
+    P, C, B, K = 1023, 8, 8, 4096                                            # context, states taken in at once, block, tokens the recurrent head chooses from
     def __init__(d, e, path):
-        z = np.load(path); A = lambda *sh: e.alloc(sh); d.e = e; d.mix, d.cn, d.w2, d.w2s, d.w2b, d.w2n, d.rnn, d.rb, d.w1 = (np.ascontiguousarray(z[k]) for k in ("mix", "ctx_norm", "w2", "w2_s", "w2_b", "w2_sum", "rnn", "rnn_b", "w1")); d.T = {}
+        z = np.load(path); d.e = e; d.mix, d.cn, d.w2, d.w2s, d.w2b, d.w2n, d.rnn, d.rb, d.w1 = (np.ascontiguousarray(z[k]) for k in ("mix", "ctx_norm", "w2", "w2_s", "w2_b", "w2_sum", "rnn", "rnn_b", "w1")); d.cand, d.many = np.zeros((d.B - 1, d.K + d.K // 2), np.int32), np.zeros(d.B - 1, np.int32); d.fr = 1e6 ** (-np.arange(64) / 64)
+        d.graphs(z); d.reset()
+    def graphs(d, z):
+        e = d.e; A = lambda *sh: e.alloc(sh); d.T = {}
         for k in z.files:
             if k == "norm" or (k[1] == "." and not k.endswith(".s")):
                 a = z[k]
                 if a.dtype == np.uint8: s = z[k + ".s"]; t = e.alloc((len(s), 2 * a.size // len(s)), ov.Type.i4); np.copyto(np.asarray(t.data).reshape(-1), a); d.T[k] = t; q = A(*s.shape); q.data[:] = s; d.T[k + ".s"] = q
                 else: t = A(*a.shape); t.data[:] = a; d.T[k] = t
-        d.kv = [(A(8, d.P, 128), A(8, d.P, 128)) for _ in range(3)]; d.req = {}; d.fr = 1e6 ** (-np.arange(64) / 64)
+        d.kv = [(A(8, d.P, 128), A(8, d.P, 128)) for _ in range(3)]; d.req = {}
         for C, m in ((0, G.draft(d.P)), (d.C, G.draft_context(d.C)), (CHUNK, G.draft_context(CHUNK))):
             r = e.compile(m).create_infer_request(); b = {}
             for p in list(r.model_inputs) + list(r.model_outputs):
@@ -241,7 +245,7 @@ class Draft:
                 r.set_tensor(n, t)
                 if n not in b: d.T.setdefault(n, t)
             d.req[C] = (r, b)
-        d.req[0][1]["x"][1:] = z["mask"]; d.reset()
+        d.req[0][1]["x"][1:] = z["mask"]
     def reset(d): d.join(); d.n, d.new, d.ctx, d.ahead, d.junk = 0, [], None, None, 0
     job = None
     def join(d):
@@ -280,14 +284,16 @@ class Draft:
         for l, (K, V) in enumerate(d.kv): LIB.kv_put(ptr(K.data), ptr(b[f"kc{l}"]), d.P, d.n, m); LIB.kv_put(ptr(V.data), ptr(b[f"vc{l}"]), d.P, d.n, m)
         return x[3]
     def rope(d, b, n, pos, T): a = (pos + np.arange(T))[:, None] * d.fr; b[n + ".cos"][:, 0] = np.cos(a); b[n + ".sin"][:, 0] = np.sin(a)
+    def block(d, last):
+        """final states of the block after token `last`, and a function that waits for their logits"""
+        e = d.e; r, b = d.req[0]
+        if d.new: d.absorb(d.C)
+        b["mask"][0, :d.P] = -1e4; b["mask"][0, :min(d.n, d.P)] = 0; b["mask"][0, (d.n + np.arange(d.junk)) % d.P] = -1e4; d.rope(b, "b", d.n, d.B); b["x"][0] = e.emb[last]; r.infer(); return b["h"].astype(np.float32), lambda: e.output(b["h"])
     def guess(d, last, pick, stop):
         """guess what follows token `last`. pick(ids, values) -> (token, its distribution); stop(confidences) -> bool ends the chain early."""
-        e, pc = d.e, time.perf_counter; t0 = pc(); r, b = d.req[0]
-        if d.new: d.absorb(d.C)
-        b["mask"][0, :d.P] = -1e4; b["mask"][0, :min(d.n, d.P)] = 0; b["mask"][0, (d.n + np.arange(d.junk)) % d.P] = -1e4; d.rope(b, "b", d.n, d.B); b["x"][0] = e.emb[last]; r.infer()
-        h = b["h"].astype(np.float32); hy = e.output(b["h"]); t1 = pc(); st = np.zeros(256, np.float32); fixed = h @ d.rnn[:, 512:512 + H].T + d.rnn[:, 512 + H:] @ d.ctx + d.rb; out, prev = [], last; ids, val, conf = np.zeros(64, np.int32), np.zeros(64, np.float32), []
+        e, pc = d.e, time.perf_counter; t0 = pc(); h, logits = d.block(last); fixed = h @ d.rnn[:, 512:512 + H].T + d.rnn[:, 512 + H:] @ d.ctx + d.rb; hy = logits(); t1 = pc(); LIB.likely(ptr(hy) + hy.strides[0], hy.strides[0] // 2, ptr(d.w2b), NV, d.B - 1, d.K, ptr(d.cand), ptr(d.many)); st = np.zeros(256, np.float32); out, prev = [], last; ids, val, conf = np.zeros(64, np.int32), np.zeros(64, np.float32), []
         for i in range(1, d.B):
             j = fixed[i] + d.rnn[:, :512] @ np.concatenate([st, d.w1[prev].astype(np.float32)]); g = 1 / (1 + np.exp(-j[:256])); st = (g * st + (1 - g) * np.tanh(j[256:512])).astype(np.float32); lat = np.ascontiguousarray(np.tanh(j[512:]), np.float32)
-            e.link(d, hy, i, lat, ids, val); v = np.tanh(val / 30) * 30; p = np.exp(v - v[0]); conf.append(float(p[0] / p.sum())); tok, q = pick(ids.copy(), v); prev = tok; out.append((tok, q))
+            LIB.draft_likely(ptr(hy) + i * hy.strides[0], ptr(d.w2), ptr(d.w2s), ptr(d.w2b), ptr(d.w2n), ptr(lat), ptr(d.cand[i - 1]), int(d.many[i - 1]), 64, ptr(ids), ptr(val)); v = np.tanh(val / 30) * 30; p = np.exp(v - v[0]); conf.append(float(p[0] / p.sum())); tok, q = pick(ids.copy(), v); prev = tok; out.append((tok, q))
             if stop(conf): break
         e.time["draft"] = e.time.get("draft", 0) + pc() - t0; e.time["chain"] = e.time.get("chain", 0) + pc() - t1; return out, conf

@@ -53,7 +53,7 @@ int g_add(const char *name, const char *kinds, const int64_t *v, long gx, long g
 }
 typedef cl_int (*copy_fn)(cl_command_queue, cl_bool, void *, const void *, size_t, cl_uint, const cl_event *, cl_event *);
 int g_copy(void *to, const void *from, size_t n) { static copy_fn f; if (!f) f = (copy_fn)clGetExtensionFunctionAddressForPlatform(pf, "clEnqueueMemcpyINTEL"); cl_int e = f(q, CL_TRUE, to, from, n, 0, 0, 0); return e ? fail("copy", e) : 0; }
-static struct { int a, b, T; double us; } seen[64]; static struct { cl_event e; double t0; int k, a, b, T, profile; } sub[4]; static int ns; long long noticed; int polls;
+static struct { int a, b, T; double us; } seen[64]; static struct { cl_event e; double t0; int k, a, b, T, profile; } sub[4]; static int ns; static double done_at;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e6 + t.tv_nsec * 1e-3; }
 // queue commands a..b-1 (gy counts per `per` tokens, 0: once per batch) behind everything queued before; returns a ticket for g_wait. The first command is sent at
 // once, so that the GPU works while the rest is being prepared
@@ -67,9 +67,9 @@ int g_submit(int a, int b, int T, int profile) {
 }
 // sleep for most of the time it took before, then look every 25 us: the driver's own wait wakes up about 0.5 ms late
 int g_wait(int h) {
-  static int slack; if (!slack) { prctl(PR_SET_TIMERSLACK, 1000ul); slack = 1; } if (!sub[h].e) return 0; double t0 = sub[h].t0, us = seen[sub[h].k].us * .93 - (now() - t0); cl_int st = CL_QUEUED; int looks = 0;
-  for (;;) { if (us > 0) { struct timespec t = {us / 1e6, (long)(us * 1e3) % 1000000000}; nanosleep(&t, 0); } cl_int e = clGetEventInfo(sub[h].e, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof st, &st, 0); if (e || st < 0) return fail("run", e ? e : st); if (st == CL_COMPLETE) break; us = 25; polls++; looks++; }
-  { struct timespec t; clock_gettime(CLOCK_MONOTONIC_RAW, &t); noticed = t.tv_sec * 1000000000ll + t.tv_nsec; } double d = now() - t0; double *m = &seen[sub[h].k].us; *m = !looks && *m > 0 ? *m * .8 : *m == 0 || d < *m ? d : *m * .9 + d * .1;      // done at the first look: may have slept too long, so look much earlier next time
+  static int slack; if (!slack) { prctl(PR_SET_TIMERSLACK, 1000ul); slack = 1; } if (!sub[h].e) return 0; double t0 = sub[h].t0 > done_at ? sub[h].t0 : done_at /* it was queued behind another: count from the end of that one */, us = seen[sub[h].k].us * .93 - (now() - t0); cl_int st = CL_QUEUED; int looks = 0, slept = us > 0;
+  for (;;) { if (us > 0) { struct timespec t = {us / 1e6, (long)(us * 1e3) % 1000000000}; nanosleep(&t, 0); } cl_int e = clGetEventInfo(sub[h].e, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof st, &st, 0); if (e || st < 0) return fail("run", e ? e : st); if (st == CL_COMPLETE) break; us = 25; looks++; }
+  done_at = now(); if (looks) seen[sub[h].k].us = done_at - t0; else if (slept) seen[sub[h].k].us *= .5;      // done at the first look: slept too long, so look much earlier next time
   if (sub[h].profile) for (int i = sub[h].a; i < sub[h].b; i++) { int T = sub[h].T; if (T < cmds[i].lo || T > cmds[i].hi || cmds[i].off) { span[2 * i] = 0; continue; } cl_ulong s, t; clWaitForEvents(1, ev + i); clGetEventProfilingInfo(ev[i], CL_PROFILING_COMMAND_START, 8, &s, 0); clGetEventProfilingInfo(ev[i], CL_PROFILING_COMMAND_END, 8, &t, 0); ms[cmds[i].name] += (t - s) / 1e6; span[2 * i] = s; span[2 * i + 1] = t; clReleaseEvent(ev[i]); }
   return 0;
 }

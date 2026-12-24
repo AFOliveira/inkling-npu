@@ -123,12 +123,6 @@ SG kernel void rows4(global const uchar *W0, global const half *X, global float 
   int g = get_group_id(0), row = g * 4, T = U[0]; global const uchar *W = W0 + (long)g * 4992; global const half *sc = (global const half *)(W + 4 * I), *x0 = X + (multi && row >= R_K ? MT * H : 0);
   int t = get_group_id(1) * 8; switch (min(8, T - t)) { case 1: ROWS4(1, 4, 1, , ) break; case 2: ROWS4(2, 4, 2, , ) break; case 3: ROWS4(3, 4, 3, , ) break; case 4: ROWS4(4, 4, 4, , ) break; case 5: case 6: ROWS4(6, 2, 3, { X4S(2, 3, 3, c) }, { X4S(2, 3, 3, c + 128) }) break; default: ROWS4(8, 2, 4, { X4S(2, 4, 4, c) }, { X4S(2, 4, 4, c + 128) }) }
 }
-// draft model, one link of its chain: logits of slot i plus a bias from the recurrent state, INT8 table [rows][256] times latent
-SG kernel void draft_link(global const uchar *W0, global const float *sc, global const float *bias, global const half *base, global const half *lat, global half *Y, global const int *U, int step) {
-  int row = get_group_id(0) * 8; half8 x = RH8(lat), z = RH8(lat + 128); global const half *b = base + U[2] * step + row; float o = 0;
-  for (int r = 0; r < 8; r++) { uchar16 u = intel_sub_group_block_read_uc16(W0 + (row + r) * 256); half8 p = convert_half8(as_char8(u.lo)), q = convert_half8(as_char8(u.hi)); float a = 0; a = MAD8(p, x, a); a = MAD8(q, z, a); float v = sub_group_reduce_add(a); if (L == r) o = v; }
-  int r = L; if (r < 8 && row + r < step) Y[row + r] = convert_half(convert_float(b[r]) + bias[row + r] + o * sc[row + r]);
-}
 // fp16 rows: sink scores (24) from the query input, dynamic taps for keys and values (32 each, global layers only)
 SG kernel void rows16(global const half *HB, global const half *X, global float *Y) {
   int r = get_group_id(0), t = get_group_id(1); global const half *w = HB + r * H, *x = X + ((r < 24 ? 0 : r < 56 ? 1 : 2) * MT + t) * H; float a = 0;
@@ -153,20 +147,24 @@ SG kernel void qkv(global const float *Y, global const float *SK, global const f
     for (int c = max(0, 1023 - p) & ~127; c < 1024; c += 128) { float8 a = 0; for (int k = 0; k < 16; k++) a += rb[k] * F8(RH8(HB + RP + k * 1024 + c)); WF8(B + (t * 24 + h) * 1056 + 16 + c, a); } }
 }
 // one token, one key head, its three query heads. Keys are stored [block of 16 positions][128][16], values [position][128]
+// The caches are cut into 16 strands of blocks. 16 threads take one each, 8 threads two after another; both add strand k to k + 8 first and then k = 0..7, so that
+// the sums come out the same to the bit whatever the batch size
 SG kernel void attn(global const half *Q, global const half *KC, global const half *VC, global const float *B, global const float *SK, global const float *Y, global half *O, global const int *U, int full, int cap, local float *S) {
   int g = get_group_id(1) & 7, t = get_group_id(1) >> 3, s = get_sub_group_id(), ns = get_num_sub_groups(), l = L, q = U[1] + t, lo = full ? 0 : max(0, q - 1023); half8 qh[3]; for (int j = 0; j < 3; j++) qh[j] = RH8(Q + (t * 24 + g * 3 + j) * 128);
-  float8 o[3] = {0, 0, 0}; float tot[3] = {0, 0, 0}; global const half *K0 = KC + g * cap * 128, *V0 = VC + g * cap * 128;
-  for (int b = lo / 16 + s; b <= q / 16; b += ns) { int ph = b % (cap / 16) * 2048; float a[3] = {0, 0, 0};
+  float8 o[3] = {0, 0, 0}; float tot[3] = {0, 0, 0}, first[3]; global const half *K0 = KC + g * cap * 128, *V0 = VC + g * cap * 128;
+  for (int half2 = 0; half2 < 16 / ns; half2++) { if (half2) { for (int j = 0; j < 3; j++) { local float *d = S + s * 400 + j * 128 + l; d[0] = o[j].s0; d[16] = o[j].s1; d[32] = o[j].s2; d[48] = o[j].s3; d[64] = o[j].s4; d[80] = o[j].s5; d[96] = o[j].s6; d[112] = o[j].s7; first[j] = tot[j]; o[j] = 0; tot[j] = 0; } }
+  LOOP for (int b = lo / 16 + s + half2 * 8; b <= q / 16; b += 16) { int ph = b % (cap / 16) * 2048; float a[3] = {0, 0, 0};
 #define KD(c, e) { half8 k = RH8(K0 + ph + (c * 16 + e) * 16); for (int j = 0; j < 3; j++) { half z = qh[j].s##c; a[j] += convert_float(hsum8(k * (half8)(sub_group_broadcast(z, e), sub_group_broadcast(z, e + 1), sub_group_broadcast(z, e + 2), sub_group_broadcast(z, e + 3), sub_group_broadcast(z, e + 4), sub_group_broadcast(z, e + 5), sub_group_broadcast(z, e + 6), sub_group_broadcast(z, e + 7)))); } }
 #define KDD(c) KD(c, 0) KD(c, 8)
     KDD(0) KDD(1) KDD(2) KDD(3) KDD(4) KDD(5) KDD(6) KDD(7)
     int p = b * 16 + l, at = 1039 - q + b * 16; for (int j = 0; j < 3; j++) { float e = a[j] * 0.08838834764f + (at >= 0 ? RF1(B + (t * 24 + g * 3 + j) * 1056 + at) : 0.f); a[j] = p < lo || p > q ? 0.f : exp(e - 40); tot[j] += a[j]; }
 #define VD(i) { float8 v = F8(RH8(V0 + ph + i * 128)); for (int j = 0; j < 3; j++) o[j] += sub_group_broadcast(a[j], i) * v; }
-    VD(0) VD(1) VD(2) VD(3) VD(4) VD(5) VD(6) VD(7) VD(8) VD(9) VD(10) VD(11) VD(12) VD(13) VD(14) VD(15) }
-  for (int j = 0; j < 3; j++) { local float *d = S + s * 400 + j * 128 + l; d[0] = o[j].s0; d[16] = o[j].s1; d[32] = o[j].s2; d[48] = o[j].s3; d[64] = o[j].s4; d[80] = o[j].s5; d[96] = o[j].s6; d[112] = o[j].s7; float z = sub_group_reduce_add(tot[j]); if (!l) S[s * 400 + 384 + j] = z; }
+    VD(0) VD(1) VD(2) VD(3) VD(4) VD(5) VD(6) VD(7) VD(8) VD(9) VD(10) VD(11) VD(12) VD(13) VD(14) VD(15) } }
+  if (ns == 8) for (int j = 0; j < 3; j++) { local float *d = S + s * 400 + j * 128 + l; o[j] = (float8)(d[0], d[16], d[32], d[48], d[64], d[80], d[96], d[112]) + o[j]; }
+  for (int j = 0; j < 3; j++) { local float *d = S + s * 400 + j * 128 + l; d[0] = o[j].s0; d[16] = o[j].s1; d[32] = o[j].s2; d[48] = o[j].s3; d[64] = o[j].s4; d[80] = o[j].s5; d[96] = o[j].s6; d[112] = o[j].s7; float z = sub_group_reduce_add(tot[j]); if (ns == 8) z = sub_group_reduce_add(first[j]) + z; if (!l) S[s * 400 + 384 + j] = z; }
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (int j = 0; j < 3; j++) { float z = exp(SK[t * 88 + g * 3 + j] - 40); for (int k = 0; k < ns; k++) z += S[k * 400 + 384 + j]; tot[j] = 1 / z; }
-  for (int c = s; c < 24; c += ns) { float v = 0; for (int k = 0; k < ns; k++) v += S[k * 400 + c * 16 + l]; int d = (g * 3 + c / 8) * 128 + (c & 7) * 16 + l; v *= tot[c / 8] / (1 + exp(-Y[t * ROWS + R_G + d])); O[t * 3072 + d] = convert_half(v); }
+  for (int j = 0; j < 3; j++) { float z = exp(SK[t * 88 + g * 3 + j] - 40); for (int k = 0; k < 8; k++) z += ns == 8 ? S[k * 400 + 384 + j] : S[k * 400 + 384 + j] + S[k * 400 + 3584 + j]; tot[j] = 1 / z; }
+  for (int c = s; c < 24; c += ns) { float v = 0; for (int k = 0; k < 8; k++) v += ns == 8 ? S[k * 400 + c * 16 + l] : S[k * 400 + c * 16 + l] + S[k * 400 + 3200 + c * 16 + l]; int d = (g * 3 + c / 8) * 128 + (c & 7) * 16 + l; v *= tot[c / 8] / (1 + exp(-Y[t * ROWS + R_G + d])); O[t * 3072 + d] = convert_half(v); }
 }
 // attention output -> residual part, then the expert input
 SG kernel void route(global const float *HS, global const float *HN, global const float *FB, global const float *AY, global half *AR, global float *PART, global half *X, global half *XE, global float *GX, global float *GS, global const int *U, int4 blk, int4 cfg, int bound, int loop, local float *S) {
@@ -198,9 +196,13 @@ SG kernel void pick(global const float *RO, global const float *FB, global int *
   if (!l && U[0] == 1) { P[0] = 8; P[1] = P[2] = 0; for (int k = 0; k < 8; k++) { P[8 + 3 * k] = ex[k]; P[9 + 3 * k] = k; P[10 + 3 * k] = 1; P[400 + k] = k; } }      // one token: no need for plan()
 }
 // (token, choice) pairs grouped by expert. P: [0] experts, [1] [2] work counters, [8 + 3e] expert, first pair, pairs; [400..] the pairs
-kernel __attribute__((reqd_work_group_size(1, 1, 1))) void plan(global const int *ID, global int *P, global const int *U, local int *c) {
-  int n = U[0] * 8, u = 0, at = 0; for (int e = 0; e < 128; e++) c[e] = 0; for (int i = 0; i < n; i++) c[ID[i]]++;
-  for (int e = 0; e < 128; e++) { int k = c[e]; if (k) { P[8 + 3 * u] = e; P[9 + 3 * u] = at; P[10 + 3 * u] = k; u++; } c[e] = at; at += k; } for (int i = 0; i < n; i++) P[400 + c[ID[i]]++] = i; P[0] = u; P[1] = P[2] = 0;
+SG kernel void plan(global const int *ID, global int *P, global const int *U, local volatile uint *seen) {
+  int n = U[0] * 8, s = get_sub_group_id(), me = s * 16 + L; if (!s && L < 4) seen[L] = 0; barrier(CLK_LOCAL_MEM_FENCE);
+  int id = me < n ? ID[me] : 999, below = 0, same = 0, before = 0; if (me < n) atomic_or(seen + (id >> 5), 1u << (id & 31)); barrier(CLK_LOCAL_MEM_FENCE);
+  LOOP for (int b = 0; b < n; b += 16) { int v = as_int(intel_sub_group_block_read((global const uint *)(ID + b))); if (b + 16 > n) v = b + L < n ? v : 1000;
+    LOOP for (int o = 0; o < 16; o++) { int w = sub_group_broadcast(v, o); below += w < id; int q = w == id; same += q; before += q & (b + o < me); } }
+  int u = 0, all = 0; for (int k = 0; k < 4; k++) { uint m = seen[k]; all += popcount(m); u += popcount(k < id >> 5 ? m : k == id >> 5 ? m & ((1u << (id & 31)) - 1) : 0u); }
+  if (me < n) { P[400 + below + before] = me; if (!before) { P[8 + 3 * u] = id; P[9 + 3 * u] = below; P[10 + 3 * u] = same; } } if (!me) { P[0] = all; P[1] = P[2] = 0; }
 }
 inline int claim(global int *c) { int v = 0; if (!L) v = atomic_inc(c); return sub_group_broadcast(v, 0); }
 #define MADI(lo, hi, x, a) (a + convert_float(hsum8((half8)(lo, hi) * (half8)(x.s0246, x.s1357))))      /* bytes hold columns 2i (low half) and 2i+1; inputs are stored evens first */
@@ -243,4 +245,49 @@ SG kernel void merge(global const float *YE, global const float *WT, global cons
 SG kernel void finish(global const float *HS, global const float *HN, global const float *FB, global float *FE, global half *XH, int4 blk, int4 cfg, int4 tap, local float *S) {
   int t = get_group_id(1), s = get_sub_group_id(), n = cfg.x + 1, id[5] = {blk.x, blk.y, blk.z, blk.w, 0}; id[cfg.x] = cfg.y; float a[8]; float8 q = RF8(FB + s * 128), x = 0; for (int k = 0; k < n; k++) a[k] = sum8(RF8(HN + ST(id[k])) * q); wsum(S, a, n); softmax(a, n);
   for (int k = 0; k < n; k++) x += a[k] * RF8(HN + ST(id[k])); a[0] = sum8(x * x); wsum(S, a, 1); global float *f = FE + t * 4 * H + s * 128; WF8(f, RF8(HS + ST(tap.x))); WF8(f + H, RF8(HS + ST(tap.y))); WF8(f + 2 * H, RF8(HS + ST(tap.z))); x *= inv(a[0]) * RF8(FB + H + s * 128); WF8(f + 3 * H, x); WH8(XH + t * H + s * 128, convert_half8(x / XS));
+}
+// ---- the draft model: 8 slots (the last token, then 7 masks) through 3 layers, looking at the main model's last DP tokens and at each other.
+// Its keys and values of those tokens (d_mix, d_rows, d_keys) are made at the end of every run of the main model
+#define DP 1023
+inline half dot8(half8 a, half8 b) { half s = a.s0 * b.s0; s = fma(a.s1, b.s1, s); s = fma(a.s2, b.s2, s); s = fma(a.s3, b.s3, s); s = fma(a.s4, b.s4, s); s = fma(a.s5, b.s5, s); s = fma(a.s6, b.s6, s); return fma(a.s7, b.s7, s); }
+SG kernel void d_norm(global float *R, global const float *A, global const float *N, global half *X, int more, local float *S) {
+  int t = get_group_id(1), s = get_sub_group_id(), o = t * H + s * 128; float8 x = RF8(A + o); if (more) x += RF8(R + o); WF8(R + o, x);
+  float a[1] = {sum8(x * x)}; wsum(S, a, 1); WH8(X + o, convert_half8(x * rsqrt(a[0] / H + 1e-12f) / XS * RF8(N + s * 128)));
+}
+// Y [t][step] = X [t][cols] W', INT4 rows with one scale each, in pairs: 128 bytes of one (its columns 0-127 low, 128-255 high), 128 of the other
+SG kernel void d_rows(global const uchar *W0, global const float *sc, global const half *X, global float *Y, int cols, int step) {
+  int row = get_group_id(0) * 4, t = get_group_id(1) * 8; X += t * cols;
+  LOOP for (int p = row; p < row + 4; p += 2) { global const uchar *W = W0 + (long)p * (cols / 2); float a[2][8]; for (int j = 0; j < 8; j++) a[0][j] = a[1][j] = 0;
+    LOOP for (int c = 0; c < cols; c += 256) { uchar8 u = intel_sub_group_block_read_uc8(W + c), v = intel_sub_group_block_read_uc8(W + c + 128);
+      LOOP for (int h = 0; h < 2; h++) { uchar8 k = h ? 0 : 4; half8 w = convert_half8(as_char8((u << k) & (uchar8)0xF0)), z = convert_half8(as_char8((v << k) & (uchar8)0xF0));
+        for (int j = 0; j < 8; j++) { half8 x = RH8(X + j * cols + c + h * 128); a[0][j] += convert_float(dot8(w, x)); a[1][j] += convert_float(dot8(z, x)); } } }
+    for (int r = 0; r < 2; r++) for (int j = 0; j < 8; j++) { float o = sub_group_reduce_add(a[r][j]); if (!L) Y[(t + j) * step + p + r] = o * sc[p + r]; } }
+}
+inline float8 d_turn(float8 x, global const float *N, global const float *CS) {            // unit size, learned scale, then rotated by the position
+  x *= rsqrt(sub_group_reduce_add(sum8(x * x)) / 128 + 1e-12f) * RF8(N); float4 c = as_float4(intel_sub_group_block_read4((global const uint *)CS)), s = as_float4(intel_sub_group_block_read4((global const uint *)CS + 64)); return (float8)(x.lo * c - x.hi * s, x.hi * c + x.lo * s);
+}
+// queries -> Q [head / 3][slot * 3 + head % 3][128], the block's own keys and values -> Q [8 and 9][head * 8 + slot]
+SG kernel void d_qkv(global const float *Y, global const float *N, global const float *CS, global half *Q) {
+  int h = get_group_id(0), t = get_group_id(1); float8 x = RF8(Y + t * 5120 + h * 128); if (h < 32) x = d_turn(x, N + (h < 24 ? 0 : 128), CS + t * 128);
+  WH8(Q + (h < 24 ? h / 3 * 24 + t * 3 + h % 3 : 192 + (h - 24) * 8 + t) * 128, convert_half8(x));
+}
+SG kernel void d_attn(global const half *Q, global const half *KV, global half *O, global const int *U, local float *S) {
+  int g = get_group_id(0), f = get_group_id(1) * 4, s = get_sub_group_id(), n = U[0], junk = U[1], have = min(n, DP), at = n % DP; half8 q[4], o[4]; float m[4], z[4];
+  for (int j = 0; j < 4; j++) { q[j] = RH8(Q + (g * 24 + f + j) * 128); o[j] = 0; m[j] = -1e30f; z[j] = 0; }
+  LOOP for (int i = s; i < DP + 8; i += 8) { global const half *k, *v; if (i < DP) { int d = i - at; d += d < 0 ? DP : 0; if (i >= have || d < junk) continue; k = KV + (g * DP + i) * 128; v = k + 8 * DP * 128; } else { k = Q + (192 + g * 8 + i - DP) * 128; v = k + 64 * 128; }
+    half8 y = RH8(k), w = RH8(v); for (int j = 0; j < 4; j++) { float a = sub_group_reduce_add(convert_float(dot8(q[j], y))) * 0.08838834764f, b = fmax(m[j], a), r = native_exp(m[j] - b), e = native_exp(a - b); m[j] = b; z[j] = z[j] * r + e; o[j] = fma(o[j], (half8)convert_half(r), w * (half8)convert_half(e)); } }
+  local float *d = S + s * 264; for (int j = 0; j < 4; j++) { local half *p = (local half *)d + j * 128 + L; p[0] = o[j].s0; p[16] = o[j].s1; p[32] = o[j].s2; p[48] = o[j].s3; p[64] = o[j].s4; p[80] = o[j].s5; p[96] = o[j].s6; p[112] = o[j].s7; if (!L) { d[256 + j] = m[j]; d[260 + j] = z[j]; } }
+  barrier(CLK_LOCAL_MEM_FENCE); int j = s >> 1, c = (s & 1) * 64 + L; float b = -1e30f, y = 0; float4 r = 0; for (int i = 0; i < 8; i++) b = fmax(b, S[i * 264 + 256 + j]);
+  for (int i = 0; i < 8; i++) { float e = native_exp(S[i * 264 + 256 + j] - b); local const half *p = (local const half *)(S + i * 264) + j * 128 + c; y += e * S[i * 264 + 260 + j]; r += e * (float4)(p[0], p[16], p[32], p[48]); }
+  r /= y; global half *w = O + (f + j) / 3 * 3072 + (g * 3 + (f + j) % 3) * 128 + c; half4 u = convert_half4(r / XS); w[0] = u.s0; w[16] = u.s1; w[32] = u.s2; w[48] = u.s3;
+}
+SG kernel void d_act(global const float *Y, global half *X) {
+  int o = get_group_id(0) * 128, t = get_group_id(1); float8 g = RF8(Y + t * 18432 + o), u = RF8(Y + t * 18432 + 9216 + o); WH8(X + t * 9216 + o, convert_half8(g / (1 + native_exp(-g)) * u / XS));
+}
+SG kernel void d_mix(global const float *F, global const float *M, global const float *N, global half *X, local float *S) {
+  int r = get_group_id(1) % 3, t = get_group_id(1) / 3, s = get_sub_group_id(), o = s * 128; float8 x = 0; for (int i = 0; i < 4; i++) x += M[r * 4 + i] * RF8(F + (t * 4 + i) * H + o);
+  float a[1] = {sum8(x * x)}; wsum(S, a, 1); WH8(X + (r * MT + t) * H + o, convert_half8(x * inv(a[0]) / XS * RF8(N + r * H + o)));
+}
+SG kernel void d_keys(global const float *Y, global const float *N, global const float *CS, global half *KV, global const int *U) {
+  int h = get_group_id(0) & 15, l = get_group_id(0) >> 4, t = get_group_id(1); float8 x = RF8(Y + (l * MT + t) * 2048 + h * 128); if (h < 8) x = d_turn(x, N + l * 128, CS + t * 128); WH8(KV + ((l * 16 + h) * DP + (U[1] + t) % DP) * 128, convert_half8(x));
 }

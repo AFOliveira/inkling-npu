@@ -184,6 +184,22 @@ void draft_step(const uint16_t *base, const int8_t *W, const float *s, const flo
     top(0, col, hi - lo, lo, k, ids[p], vals[p]); free(col); }
   int at[P] = {0}; for (int i = 0; i < k; i++) { int m = -1; for (int p = 0; p < P; p++) if (at[p] < k && (m < 0 || vals[p][at[p]] > vals[m][at[m]])) m = p; id[i] = ids[m][at[m]]; val[i] = vals[m][at[m]++]; }
 }
+// The recurrent head only has to look at tokens that are likely already: for each of `np` positions the ~k best of base + bias, unordered (k + k/2 at most; a sample
+// of every 16th token sets the limit). Returns their number in cnt
+void likely(const uint16_t *base, long step, const float *b, long nv, int np, int k, int32_t *id, int32_t *cnt) {
+  _Pragma("omp parallel for schedule(dynamic, 1) num_threads(4)") for (int p = 0; p < np; p++) {
+    const uint16_t *y = base + p * step; float s[1 << 14], v[1024]; int32_t x[1024], m = 0, cap = k + k / 2, *o = id + (long)p * cap, q = k / 16; for (long i = 0; i * 16 < nv; i++) s[i] = _cvtsh_ss(y[i * 16]) + b[i * 16]; top(0, s, (nv + 15) / 16, 0, q, x, v);
+    __m256 thr = _mm256_set1_ps(v[q - 1]); for (long i = 0; i + 8 <= nv && m <= cap - 8; i += 8) for (int h = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((void *)(y + i))), _mm256_loadu_ps(b + i)), thr, _CMP_GE_OQ)); h; h &= h - 1) o[m++] = i + __builtin_ctz(h);
+    cnt[p] = m; }
+}
+// draft_step for those tokens only
+void draft_likely(const uint16_t *base, const int8_t *W, const float *s, const float *b, const int32_t *sum, const float *latent, const int32_t *c, int m, int k, int32_t *id, float *val) {
+  uint8_t u[256] __attribute__((aligned(32))); float col[1 << 15]; int32_t at[64]; for (int i = 0; i < 256; i++) u[i] = (uint8_t)(int)(lrintf(latent[i] * 127) + 128);
+  for (int j = 0; j < m; j++) { long r = c[j]; const int8_t *w = W + r * 256; if (j + 12 < m) for (int i = 0; i < 256; i += 64) _mm_prefetch((const char *)W + c[j + 12] * 256L + i, _MM_HINT_T0); __m256i a = _mm256_setzero_si256();
+    for (int i = 0; i < 256; i += 32) a = _mm256_dpbusd_avx_epi32(a, _mm256_load_si256((void *)(u + i)), _mm256_loadu_si256((void *)(w + i)));
+    __m128i q = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1)); q = _mm_hadd_epi32(q, q); q = _mm_hadd_epi32(q, q); col[j] = _cvtsh_ss(base[r]) + b[r] + (_mm_cvtsi128_si32(q) - 128 * sum[r]) * s[r] / 127; }
+  while (m & 7) col[m++] = -1e30f; top(0, col, m, 0, k, at, val); for (int i = 0; i < k; i++) id[i] = c[at[i]];
+}
 // ---- weights in the order in which the GPU kernels read them
 // n experts of 3,981,312 bytes: gate rows, up rows (1,152 bytes each), down rows (576). Pieces of 4,608 bytes, one per claim of a thread: 2 gate + 2 up rows,
 // 128 bytes of each in turn; then 8 down rows, 64 bytes of each in turn
@@ -202,4 +218,10 @@ void int4_rows(const int8_t *w, const float *sc, long rows, uint8_t *out) {
       float best = 1e30f, z = 1; for (int k = 0; k < 12; k++) { float t = top / 7.5f * (1 - .05f * k), q = 1 / t, e = 0; for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] * q); v = v < -8 ? -8 : v > 7 ? 7 : v; float d = v * t - x[c[i]]; e += d * d; } if (e < best) { best = e; z = t; } }
       s[m * 16 + l] = _cvtss_sh(z * sc[r] / 16, 0);                    // the kernel sees nibbles in the high half of a byte, times 16
       for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] / z); int q = v < -8 ? -8 : v > 7 ? 7 : (int)v; o[c[i] / 256 * 128 + c[i] % 128] |= (q & 15) << (c[i] & 128 ? 4 : 0); } } }
+}
+
+// the draft's INT4 rows (columns in order, low nibble first) -> pairs of rows for d_rows: 128 bytes of one (columns 0-127 low, 128-255 high), 128 of the other
+void draft_rows(const uint8_t *w, long rows, long cols, uint8_t *o) {
+  _Pragma("omp parallel for num_threads(8)") for (long r = 0; r < rows; r++) { const uint8_t *x = w + r * cols / 2; uint8_t *y = o + (r & ~1L) * cols / 2 + (r & 1) * 128;
+    for (long c = 0; c < cols; c += 256) for (int i = 0; i < 128; i++) { long a = c + i, b = a + 128; int lo = x[a / 2] >> (a & 1) * 4 & 15, hi = x[b / 2] >> (b & 1) * 4 & 15; y[c + i] = lo | hi << 4; } }
 }

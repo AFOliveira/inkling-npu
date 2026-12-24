@@ -1,6 +1,6 @@
 """The main model on the laptop's Arc iGPU, the draft model and the output layer on the NPU. Same interface as runtime.Engine."""
 import runtime as R, ctypes, glob, json, os, sys, time, numpy as np, openvino as ov, graphs as G
-from runtime import H, NV, LAYERS, TAPS, Draft, ptr, f16; from concurrent.futures import ThreadPoolExecutor
+from runtime import H, NV, LAYERS, TAPS, Draft, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
 HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN = 64, 128, 1088; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
 AV, AO, AZ = 1888 * 4992, 1888 * 4992 + 1024 * H, 1888 * 4992 + 1024 * H + H * 3072      # a layer's attention weights: query, gate, distance and key rows INT4, value rows INT8, output rows INT8
 def library():
@@ -15,14 +15,39 @@ def open_engine(path, ctx_len=4096, gpu=True, **k):
         try: return GpuEngine(path, ctx_len, **k)
         except (OSError, RuntimeError) as e: print(f"GPU not available ({str(e)[:200]}), using the NPU alone", file=sys.stderr)
     return R.Engine(path, ctx_len, **k)
+class GpuDraft(Draft):
+    """The draft model on the GPU. On the NPU it takes 13 ms instead of 3: between two drafts the NPU's clock falls to half, and tiny jobs do not keep it up"""
+    def graphs(d, z):
+        """weights and commands. Its keys and values of the main model's tokens are made at the end of every run (e.end), so there is nothing to catch up on"""
+        e = d.e; F, h2 = np.float32, f16; D = lambda *a, t=F: e.buf(a, t, False); a_ = lambda x: x.ctypes.data; i = lambda x: ("i", int(x)); loc = lambda n: ("l", 4 * n); wide = 288; W, SC, o, at = {}, {}, 0, 0; blobs, sc = [], []
+        for l in range(3):
+            for n, cols in (("q", H), ("k", H), ("v", H), ("gt", H), ("up", H), ("dn", 9216), ("o", 3072), ("kc", H), ("vc", H)):
+                a, c = z[f"{l}.{n}"], z[f"{l}.{n}.s"]; b = np.empty(a.size, np.uint8); R.LIB.draft_rows(ptr(np.ascontiguousarray(a)), len(c), cols, ptr(b)); W[l, n], SC[l, n] = o, at; o += b.size; at += len(c); blobs.append(b); sc.append(c[:, 0].astype(F))
+        w, s = D(o, t=np.uint8), D(at); N = np.concatenate([np.concatenate([z[f"{l}.{n}"].ravel() for n in ("n1", "n2")]) for l in range(3)] + [z["norm"].ravel()] + [np.concatenate([z[f"{l}.{n}"].ravel() for n in ("qn", "kn")]) for l in range(3)] + [z[f"{l}.knc"].ravel() for l in range(3)]).astype(F); n = D(N.size); cn, mix = D(3, H), D(16)
+        e.fill([(np.concatenate(blobs), 0, o, w), (np.concatenate(sc), 0, at * 4, s), (N, 0, N.nbytes, n), (np.ascontiguousarray(d.cn[:3], F), 0, 3 * H * 4, cn), (np.ascontiguousarray(d.mix, F), 0, 64, mix)])
+        KV = e.buf((3, 2, 8, d.P, 128), h2); d.kv = [tuple(SimpleNamespace(data=KV[l, j], byte_size=KV[l, j].nbytes) for j in (0, 1)) for l in range(3)]; d.x = e.buf((8, H)); d.x[1:] = z["mask"]; d.u = e.buf((8,), np.int32); d.cs, d.cc = e.buf((8, 2, 64)), e.buf((MT, 2, 64)); qh, rh = 7 * H * 4, 7 * H * 4 + 3 * 256 * 4
+        X, Y, A, P = e.spare; rows = lambda l, k, cols, x, y, step, count, par=0: e.add("d_rows", (w + W[l, k], s + SC[l, k] * 4, x, y, i(cols), i(step)), count // 4 * 16, 1, 16, 8, par)
+        e.end = e.add("d_mix", (a_(e.FE), mix, cn, X, loc(144)), wide, 3, wide)                          # part of every run of the main model
+        for l in range(3): rows(l, "kc", H, X + l * MT * H * 2, Y + l * MT * 2048 * 4, 2048, 2048, l > 0)
+        e.end = e.add("d_keys", (Y, n + rh, a_(d.cc), a_(KV), a_(e.U)), 48 * 16, 1, 16) + 1; d.first = e.end
+        for l in range(3):
+            e.add("d_norm", (P, A if l else a_(d.x), n + l * 2 * H * 4, X, i(l > 0), loc(144)), wide, 1, wide); rows(l, "q", H, X, Y, 5120, 5120); e.add("d_qkv", (Y, n + qh + l * 1024, a_(d.cs), X), 40 * 16, 1, 16)
+            e.add("d_attn", (X, a_(KV) + l * 16 * d.P * 256, X + 2 * 256 * 128 * 2, a_(d.u), loc(8 * 264)), 8 * 128, 6, 128, 8); rows(l, "o", 3072, X + 2 * 256 * 128 * 2, A, H, H); e.add("d_norm", (P, A, n + (l * 2 + 1) * H * 4, X, i(1), loc(144)), wide, 1, wide)
+            rows(l, "gt", H, X, Y, 18432, 18432); e.add("d_act", (Y, X), 72 * 16, 1, 16); rows(l, "dn", 9216, X, A, H, H)
+        d.last = e.add("d_norm", (P, A, n + 6 * H * 4, a_(e.XH), i(1), loc(144)), wide, 1, wide) + 1
+    def turn(d, a, pos): t = (pos + np.arange(len(a)))[:, None] * d.fr; a[:, 0] = np.cos(t); a[:, 1] = np.sin(t)
+    def start(d, feat): pass
+    def add(d, feat, pos): k = len(feat); f = feat[-1]; x = d.mix[3] @ f; d.ctx = x / np.sqrt((x * x).mean() + 1e-6) * d.cn[3]; d.n += k; d.junk = max(d.junk, d.e.now) - k
+    def block(d, last):
+        e = d.e; d.x[0] = e.emb[last]; d.u[:2] = d.n, d.junk; d.turn(d.cs, d.n); t = e.ok(e.L.g_submit(d.first, d.last, 8, e.prof)); o = e.head(0, 8, False); e.ok(e.L.g_wait(t)); return e.XH[:8].astype(np.float32) * 16, lambda: (e.ok(e.L.g_wait(o)), e.LG[:, :NV])[1]      # the chain's fixed part is computed while the GPU does the output layer
 class GpuEngine(R.Engine):
-    COST, DRAFT = (1, 1.2, 1.38, 1.54, 1.76, 1.9, 2.05, 2.2), .45
+    COST, DRAFT = (1, 1.28, 1.52, 1.66, 1.92, 2.08, 2.26, 2.4), .27
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True, opts="", win=WIN):
         """win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
         t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.prof = 0; s.pool = ThreadPoolExecutor(1)
         o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={MT} -DRR={RR} -DFLOOR=8192 {opts}"; src = open(HERE + "/gpu.cl").read(); import hashlib; s.tag = tag = hashlib.sha1((o + src).encode()).hexdigest()[:12]
         s.ok(s.L.g_init(src.encode(), o.encode(), f"{path}/blobs/gpu_{tag}.bin".encode())); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
-        s.draft_table = np.load(path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None; s.load(path); t1 = time.time(); s.build(); s.reset(); s.draft = Draft(s, path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None
+        s.draft_table = np.load(path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None; s.load(path); t1 = time.time(); s.build(); s.reset(); kind = {"gpu": GpuDraft, "npu": Draft}.get(draft, GpuDraft); s.draft = kind(s, path + "/draft.npz") if s.draft_table else None; s.finals()
         if verbose: print(f"weights {t1-t0:.1f}s, graphs+buffers {time.time()-t1:.1f}s", file=sys.stderr)
     def ok(s, r):
         if r < 0: raise RuntimeError(s.L.g_msg().decode()[:3000])
@@ -100,19 +125,20 @@ class GpuEngine(R.Engine):
             if v == 0: fetch(0, 34, 0, 1)
             c = add("pre", (HN, FB, X, GX, GS, blk, cfg, i(full), i(loop), loc(18 * 8)), wide, 3 if multi else 1, wide); gates(0, 3)
             fetch(1, 132, v, 0); add("rows4", (AW, X, Y, U, i(multi)), 1888 * 16, 1, 16, 8, 1); add("rows8", (AW, AS, X, Y, U, i(H), i(8576), i(multi), i(AV - 7552 * H), i(7552)), 256 * 16, 1, 16, 8, 1); two("rows16", HV, HB, 4, (X, SK), (88 if full else 24) * 16, 1, 16, par=1)
-            add("qkv", (Y, SK, FB, HB, Q, KR, VR, KC, VC, B, U, i(full), i(cap)), 64 * 16, 1, 16); add("attn", (Q, KC, VC, B, SK, Y, O, U, i(full), i(cap), loc(16 * 400)), 256, 8, 256)
+            add("qkv", (Y, SK, FB, HB, Q, KR, VR, KC, VC, B, U, i(full), i(cap)), 64 * 16, 1, 16); [add("attn", (Q, KC, VC, B, SK, Y, O, U, i(full), i(cap), loc(n * 400)), n * 16, 8, n * 16, lo=a, hi=b) for n, a, b in ((16, 1, 4), (8, 5, MT))]
             add("rows8", (AW, AS + 8576 * 4, O, AY, U, i(3072), i(H), i(0), i(AO), i(0)), H // 4 * 16, 1, 16, 8)
-            add("route", (HS, HN, FB, AY, AR, PART, X, XE, GX, GS, U, blk, cfg, i(bound), i(loop), loc(18 * 8)), wide, 1, wide); gates(3, 1); two("router", HV, HB, 4, (X, RO), 128 * 16, 1, 16); add("pick", (RO, FB, ID, WT, P, U), 16, 1, 16); add("plan", (ID, P, U, loc(128)), 1, 0, 1, lo=2)
+            add("route", (HS, HN, FB, AY, AR, PART, X, XE, GX, GS, U, blk, cfg, i(bound), i(loop), loc(18 * 8)), wide, 1, wide); gates(3, 1); two("router", HV, HB, 4, (X, RO), 128 * 16, 1, 16); add("pick", (RO, FB, ID, WT, P, U), 16, 1, 16); add("plan", (ID, P, U, loc(4)), 64, 0, 64, lo=2, hi=8); add("plan", (ID, P, U, loc(4)), 512, 0, 512, lo=9)
             if v < 47: fetch(0, 34, v + 1, 0)
             for W, a, b in ((EV, 1, 8), (s.EW[l], 9, MT)): add("up", (W, ES, XE, ZE, P), 1024 * 16, 0, 16, 1, v < 47, a, b); add("down", (W, ES, ZE, YE, P), 1024 * 16, 0, 16, 1, 0, a, b)
             e = add("merge", (YE, WT, FB, MR, PART, HS, HN, U, i(v + 1), loc(18 * 8)), wide, 1, wide); s.vis.append((c, e + 1))
-        t = {b: a for a, b in TAPS.items()}; s.end = add("finish", (HS, HN, s.FB[24], a_(s.FE), a_(s.XH), I4(*bl), I4(len(bl), 48), I4(t[0], t[1], t[2]), loc(18 * 8)), wide, 1, wide) + 1; add("logits", (past(s.WU, (NV + 2) * H), s.US, a_(s.XH), a_(s.LG), a_(s.UL), i(H), i(NV + 2), i(0), i(0), i(0)), (NV + 2) // 4 * 16, 1, 16, 8)
-        if s.draft_table:                                                    # the draft's chain
-            z = s.draft_table; n = NV + 2 + 7 & ~7; W, S2, B2 = D(n * 256, t=np.uint8), D(n), D(n); s.LT, s.LK = s.buf((256,), h2), s.buf((n,), h2); s.fill([(z["w2"], 0, NV * 256, W), (np.ascontiguousarray(z["w2_s"], np.float32), 0, NV * 4, S2), (np.ascontiguousarray(z["w2_b"], np.float32), 0, NV * 4, B2)])
-            s.chain = add("draft_link", (W, S2, B2, a_(s.LG), a_(s.LT), a_(s.LK), U, i(NV + 2)), n // 8 * 16, 0, 16)
+        t = {b: a for a, b in TAPS.items()}; s.end = add("finish", (HS, HN, s.FB[24], a_(s.FE), a_(s.XH), I4(*bl), I4(len(bl), 48), I4(t[0], t[1], t[2]), loc(18 * 8)), wide, 1, wide) + 1; s.add, s.spare, s.view = add, (X, Y, AY, PART), past
+    def finals(s):
+        """the output layer"""
+        a_ = lambda x: x.ctypes.data; i = lambda x: ("i", int(x)); h2 = f16; D = lambda *a, t=np.float32: s.buf(a, t, False)
+        s.out = s.add("logits", (s.view(s.WU, (NV + 2) * H), s.US, a_(s.XH), a_(s.LG), a_(s.UL), i(H), i(NV + 2), i(0), i(0), i(0)), (NV + 2) // 4 * 16, 1, 16, 8)
     def head(s, first, n, wait=True):
         """logits of n of the last run's final states, from `first` on. Queued behind the run, so it need not have finished"""
-        s.UL[0], s.UL[3] = n, first; t = s.ok(s.L.g_submit(s.end, s.end + 1, n, s.prof)); return s.ok(s.L.g_wait(t)) if wait else t
+        s.UL[0], s.UL[3] = n, first; t = s.ok(s.L.g_submit(s.out, s.out + 1, n, s.prof)); return s.ok(s.L.g_wait(t)) if wait else t
     def reset(s):
         s.n = s.hi = s.base = 0; s.marks = {}
         if s.draft: s.draft.reset()
@@ -172,14 +198,17 @@ class GpuEngine(R.Engine):
         t = s.start(toks); h = s.head(len(toks) - 1, 1, False) if want_logits else None; s.finish(t, len(toks)); s.commit(len(toks))
         if not want_logits: return None
         s.ok(s.L.g_wait(h)); y = s.LG[0, :NV]; return y if raw else np.tanh(y.astype(np.float32) / 30) * 30
-    def output(s, x): s.XH[:len(x)] = x / 16; s.head(0, len(x)); return s.LG[:, :NV]
-    def link(s, d, y, i, lat, ids, val): s.LT[:] = lat; s.U[2] = i; s.ok(s.L.g_run(s.chain, s.chain + 1, 1, s.prof)); R.LIB.top16(ptr(s.LK), NV, 64, ptr(ids), ptr(val))
+    def output(s, x, n=8):
+        if x is not None: s.XH[:n] = x / 16
+        s.head(0, n); return s.LG[:, :NV]
     def check(s, toks):
         t = s.start(toks); h = s.head(0, len(toks), False); s.finish(t, len(toks))
         if s.draft: s.draft.start(s.feat)                                    # the NPU works while the GPU does the output layer
         s.ok(s.L.g_wait(h)); return s.LG[:len(toks), :NV]
     def start(s, toks, upto=None):
-        n = len(toks); assert n <= MT and s.n + n <= s.PF + 1, "context full"; s.hi = max(s.hi, s.n + n); s.IN[:n] = s.emb[toks]; s.U[:2] = n, s.n; s.at = time.perf_counter(); return s.ok(s.L.g_submit(s.first, s.end if upto is None else s.vis[upto][1], n, s.prof))
+        n = len(toks); assert n <= MT and s.n + n <= s.PF + 1, "context full"; s.hi = max(s.hi, s.n + n); s.IN[:n] = s.emb[toks]; s.U[:2] = n, s.n; s.turn(n); s.at = time.perf_counter(); return s.ok(s.L.g_submit(s.first, s.end if upto is None else s.vis[upto][1], n, s.prof))
+    def turn(s, n):
+        if isinstance(s.draft, GpuDraft): s.draft.turn(s.draft.cc[:n], s.n)
     def finish(s, t, n): s.ok(s.L.g_wait(t)); s.feat = s.FE[:n].copy(); s.now = n; s.time["gpu"] += time.perf_counter() - s.at; s.time["steps"] += 1
     def run(s, toks, upto=None): s.finish(s.start(toks, upto), len(toks))
     def commit(s, k):

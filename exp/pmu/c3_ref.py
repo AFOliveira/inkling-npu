@@ -1,7 +1,7 @@
 # args: save|compare VERSION: logits of a fixed set of batches (1, 3, 4, 6, 8, 40, 64 tokens), to check a rearrangement bit by bit; and the time per batch
 e = load(args[1]); fill(e); R = {}; T = {}
 for n in (1, 3, 4, 6, 8, 12, 40): e.run(ids[60:60 + n]); R[str(n)] = np.array(e.XH[:n])
-for n in (1, 4, 8, 64):
+for n in (1, 2, 3, 4, 5, 6, 7, 8, 64):
     t = []
     for _ in range(12 if n < 9 else 4): q = pc(); e.check(ids[60:60 + n]) if n < 9 else e.run(ids[60:60 + n]); t.append((pc() - q) * 1e3)
     T[n] = np.median(t)
