@@ -214,7 +214,7 @@ SG kernel void qkv(global const float *Y, global const float *SK, global const f
   else if (j < 40) { int v = j >= 32, h = (j - 24) & 7, o = (v ? R_V : R_K) + h * 128; global const float *Y0 = Y + o, *tap = FB + (v ? V_CONV : K_CONV) + h * 128; global half *R = (v ? VR : KR) + h * 128; float8 x = RF8(y + o), z = x;
     LOOP for (int k = 0; k < 4; k++) { float8 a = RF8(tap + k * 1024); if (full) a += SK[t * 88 + (v ? 56 : 24) + h * 4 + k]; z += a * PAST(Y0, ROWS, R, 1024, k); }
     WH8(R + (p & (RR - 1)) * 1024, convert_half8(x)); z *= full ? 1 / 3.f : 0.4472135955f; float n = sub_group_reduce_add(sum8(z * z)); int c = p % cap;
-    if (v) WH8(VC + (h * cap + c) * 128, convert_half8(z * rsqrt(n / 128 + 1e-12f)));
+    if (v) { half8 y = convert_half8(z * rsqrt(n / 128 + 1e-12f)); global ushort *d = (global ushort *)(VC + (h * cap + (c & ~15)) * 128 + (c & 15) * 32); intel_sub_group_block_write_us2(d, as_ushort2(y.s01)); intel_sub_group_block_write_us2(d + 512, as_ushort2(y.s23)); intel_sub_group_block_write_us2(d + 1024, as_ushort2(y.s45)); intel_sub_group_block_write_us2(d + 1536, as_ushort2(y.s67)); }
     else { half8 k = convert_half8(z * fmin(1.f, 22.627417f * rsqrt(n + 1e-9f))); global half *d = KC + (h * cap + (c & ~15)) * 128 + l * 16 + (c & 15); d[0] = k.s0; d[256] = k.s1; d[512] = k.s2; d[768] = k.s3; d[1024] = k.s4; d[1280] = k.s5; d[1536] = k.s6; d[1792] = k.s7; } }
   else { int h = j - 40; float r = RF1(y + R_R + h * 16); r *= fmin(1.f, 8 * rsqrt(sub_group_reduce_add(r * r) + 1e-9f)) * tau; float rb[16];
 #define RB(k) rb[k] = sub_group_broadcast(r, k);
@@ -222,30 +222,47 @@ SG kernel void qkv(global const float *Y, global const float *SK, global const f
     for (int c = max(0, 1023 - p) & ~127; c < 1024; c += 128) { float8 a = 0; for (int k = 0; k < 16; k++) a += rb[k] * F8(RH8(HB + RP + k * 1024 + c)); WF8(B + (t * 24 + h) * 1056 + 16 + c, a); } }
 }
 #endif
-// one token, one key head, its three query heads. Keys are stored [block of 16 positions][128][16], values [position][128]
-// The caches are cut into 16 strands of blocks. 16 threads take one each, 8 threads two after another; both add strand k to k + 8 first and then k = 0..7, so that
-// the sums come out the same to the bit whatever the batch size
-#define KD(c, e) { half8 k = RH8(K0 + ph + (c * 16 + e) * 16); for (int j = 0; j < 3; j++) { half z = qh[j].s##c; a[j] += convert_float(hsum8(k * (half8)(sub_group_broadcast(z, e), sub_group_broadcast(z, e + 1), sub_group_broadcast(z, e + 2), sub_group_broadcast(z, e + 3), sub_group_broadcast(z, e + 4), sub_group_broadcast(z, e + 5), sub_group_broadcast(z, e + 6), sub_group_broadcast(z, e + 7)))); } }
-#define KDD(c) KD(c, 0) KD(c, 8)
-#define VD(i) { float8 v = F8(RH8(V0 + ph + i * 128)); for (int j = 0; j < 3; j++) o[j] += sub_group_broadcast(a[j], i) * v; }
-#define ATTN(name, NS) SG kernel void name(global const half *Q, global const half *KC, global const half *VC, global const float *B, global const float *SK, global const float *Y, global half *O, global const int *U, int full, int cap, local float *S) { \
-  int g = get_group_id(1) & 7, t = get_group_id(1) >> 3, s = get_sub_group_id(), l = L, q = U[1] + t, lo = full ? 0 : max(0, q - 1023); half8 qh[3]; for (int j = 0; j < 3; j++) qh[j] = RH8(Q + (t * 24 + g * 3 + j) * 128); \
-  float8 o[3] = {0, 0, 0}; float tot[3] = {0, 0, 0}, first[3]; global const half *K0 = KC + g * cap * 128, *V0 = VC + g * cap * 128; \
-  for (int half2 = 0; half2 < 16 / NS; half2++) { if (half2) { for (int j = 0; j < 3; j++) { local float *d = S + s * 400 + j * 128 + l; d[0] = o[j].s0; d[16] = o[j].s1; d[32] = o[j].s2; d[48] = o[j].s3; d[64] = o[j].s4; d[80] = o[j].s5; d[96] = o[j].s6; d[112] = o[j].s7; first[j] = tot[j]; o[j] = 0; tot[j] = 0; } } \
-  LOOP for (int b = lo / 16 + s + half2 * 8; b <= q / 16; b += 16) { int ph = b % (cap / 16) * 2048; float a[3] = {0, 0, 0}; \
-    KDD(0) KDD(1) KDD(2) KDD(3) KDD(4) KDD(5) KDD(6) KDD(7) \
-    int p = b * 16 + l, at = 1039 - q + b * 16; for (int j = 0; j < 3; j++) { float e = a[j] * 0.08838834764f + (at >= 0 ? RF1(B + (t * 24 + g * 3 + j) * 1056 + at) : 0.f); a[j] = p < lo || p > q ? 0.f : exp(e - 40); tot[j] += a[j]; } \
-    VD(0) VD(1) VD(2) VD(3) VD(4) VD(5) VD(6) VD(7) VD(8) VD(9) VD(10) VD(11) VD(12) VD(13) VD(14) VD(15) } } \
-  if (NS == 8) for (int j = 0; j < 3; j++) { local float *d = S + s * 400 + j * 128 + l; o[j] = (float8)(d[0], d[16], d[32], d[48], d[64], d[80], d[96], d[112]) + o[j]; } \
-  for (int j = 0; j < 3; j++) { local float *d = S + s * 400 + j * 128 + l; d[0] = o[j].s0; d[16] = o[j].s1; d[32] = o[j].s2; d[48] = o[j].s3; d[64] = o[j].s4; d[80] = o[j].s5; d[96] = o[j].s6; d[112] = o[j].s7; float z = sub_group_reduce_add(tot[j]); if (NS == 8) z = sub_group_reduce_add(first[j]) + z; if (!l) S[s * 400 + 384 + j] = z; } \
-  barrier(CLK_LOCAL_MEM_FENCE); \
-  for (int j = 0; j < 3; j++) { float z = exp(SK[t * 88 + g * 3 + j] - 40); for (int k = 0; k < 8; k++) z += NS == 8 ? S[k * 400 + 384 + j] : S[k * 400 + 384 + j] + S[k * 400 + 3584 + j]; tot[j] = 1 / z; } \
-  for (int c = s; c < 24; c += NS) { float v = 0; for (int k = 0; k < 8; k++) v += NS == 8 ? S[k * 400 + c * 16 + l] : S[k * 400 + c * 16 + l] + S[k * 400 + 3200 + c * 16 + l]; int d = (g * 3 + c / 8) * 128 + (c & 7) * 16 + l; v *= tot[c / 8] / (1 + exp(-Y[t * ROWS + R_G + d])); O[t * 3072 + d] = convert_half(v); } \
-}
+// Attention: one key head and its three query heads. Keys are stored [block of 16 positions][128][16], values [block][4 x 32 columns][16][32]. The sums run over 16 strands of blocks (block
+// number mod 16), and the strands are added in order, so that the result is the same to the bit whatever the batch size
 #ifdef BIG
-ATTN(attn8, 8)
-#else
-ATTN(attn, 16)
+#define STRAND(lo, k) ((lo) / 16 + (((k) - (lo) / 16) & 15))
+#define KQ(k, z, c, e) convert_float(mad(k.s7, sub_group_broadcast(z.s##c, e + 7), mad(k.s6, sub_group_broadcast(z.s##c, e + 6), mad(k.s5, sub_group_broadcast(z.s##c, e + 5), mad(k.s4, sub_group_broadcast(z.s##c, e + 4), mad(k.s3, sub_group_broadcast(z.s##c, e + 3), mad(k.s2, sub_group_broadcast(z.s##c, e + 2), mad(k.s1, sub_group_broadcast(z.s##c, e + 1), k.s0 * sub_group_broadcast(z.s##c, e)))))))))
+#define ATT_ARGS global const half *Q, global const half *KC, global const half *VC, global const float *B, global const float *SK, global const float *Y, global half *O, global const int *U, int full, int cap, local float *S
+#define SCORE(a, i, q, lo, b) { int at = 1039 - (q) + (b) * 16, p = (b) * 16 + l; float e = -40; if (at >= 0) e += RF1(B + (i) * 1056 + min(at, 1039)); a = (p < (lo) || p > (q) ? 0.f : 1.f) * native_exp(mad(a, 0.08838834764f, e)); }
+// one token: 16 threads, a strand each. All keys of a block are requested before any is used: waiting for them one by one took most of the time
+SG kernel void attn1(ATT_ARGS) {
+  int g = get_group_id(1) & 7, t = get_group_id(1) >> 3, s = get_sub_group_id(), l = L, q = U[1] + t, lo = full ? 0 : max(0, q - 1023); half8 qh[3]; for (int j = 0; j < 3; j++) qh[j] = RH8(Q + (t * 24 + g * 3 + j) * 128);
+  float8 o[3] = {0, 0, 0}; float tot[3] = {0, 0, 0}; global const half *K0 = KC + g * cap * 128, *V0 = VC + g * cap * 128;
+  LOOP for (int b = STRAND(lo, s); b <= q / 16; b += 16) { int ph = b % (cap / 16) * 2048; float a[3] = {0, 0, 0};
+    { half8 k[8], m[8]; for (int i = 0; i < 8; i++) k[i] = RH8(K0 + ph + i * 128); for (int i = 0; i < 8; i++) m[i] = RH8(K0 + ph + 1024 + i * 128);
+#define K1(k, i, c) for (int j = 0; j < 3; j++) { a[j] += KQ(k[i], qh[j], c, 0); a[j] += KQ(k[i + 1], qh[j], c, 8); }
+      K1(k, 0, 0) K1(k, 2, 1) K1(k, 4, 2) K1(k, 6, 3) K1(m, 0, 4) K1(m, 2, 5) K1(m, 4, 6) K1(m, 6, 7) }
+    for (int j = 0; j < 3; j++) { SCORE(a[j], t * 24 + g * 3 + j, q, lo, b) tot[j] += a[j]; }
+#define V4(i, h, x, y) { float8 f = F8(v[i]); for (int j = 0; j < 3; j++) { float w = sub_group_broadcast(a[j], (h) * 4); o[j].s##x += w * f.s0; o[j].s##y += w * f.s1; w = sub_group_broadcast(a[j], (h) * 4 + 1); o[j].s##x += w * f.s2; o[j].s##y += w * f.s3; w = sub_group_broadcast(a[j], (h) * 4 + 2); o[j].s##x += w * f.s4; o[j].s##y += w * f.s5; w = sub_group_broadcast(a[j], (h) * 4 + 3); o[j].s##x += w * f.s6; o[j].s##y += w * f.s7; } }
+    { half8 v[8]; for (int i = 0; i < 8; i++) v[i] = RH8(V0 + ph + i * 128); V4(0, 0, 0, 1) V4(1, 1, 0, 1) V4(2, 2, 0, 1) V4(3, 3, 0, 1) V4(4, 0, 2, 3) V4(5, 1, 2, 3) V4(6, 2, 2, 3) V4(7, 3, 2, 3) }
+    { half8 v[8]; for (int i = 0; i < 8; i++) v[i] = RH8(V0 + ph + 1024 + i * 128); V4(0, 0, 4, 5) V4(1, 1, 4, 5) V4(2, 2, 4, 5) V4(3, 3, 4, 5) V4(4, 0, 6, 7) V4(5, 1, 6, 7) V4(6, 2, 6, 7) V4(7, 3, 6, 7) } }
+  for (int j = 0; j < 3; j++) { intel_sub_group_block_write8((local uint *)(S + s * 400 + j * 128), as_uint8(o[j])); float z = sub_group_reduce_add(tot[j]); if (!l) S[s * 400 + 384 + j] = z; } barrier(CLK_LOCAL_MEM_FENCE);
+  for (int j = 0; j < 3; j++) { float z = exp(SK[t * 88 + g * 3 + j] - 40); for (int k = 0; k < 16; k++) z += S[k * 400 + 384 + j]; tot[j] = 1 / z; }
+  for (int c = s; c < 24; c += 16) { float v = 0; for (int k = 0; k < 16; k++) v += as_float(intel_sub_group_block_read((local const uint *)(S + k * 400 + c * 16))); int d = (g * 3 + c / 8) * 128 + (c & 7) * 16 + l; O[t * 3072 + d] = convert_half(v * (tot[c / 8] / (1 + exp(-Y[t * ROWS + R_G + d])))); }
+}
+// four tokens: 4 threads, which take the strands one after another
+SG kernel void attn4(ATT_ARGS) {
+  int n = get_num_groups(1) / 8, g = get_group_id(1) / n, t = get_group_id(1) % n * 4, s = get_sub_group_id(), l = L, q = U[1] + t, lo = full ? 0 : max(0, q - 1023);
+  float2 sum[12]; float z[3]; for (int j = 0; j < 12; j++) sum[j] = 0; for (int j = 0; j < 3; j++) z[j] = exp(SK[(t + s) * 88 + g * 3 + j] - 40); global const half *K0 = KC + g * cap * 128, *V0 = VC + g * cap * 128 + s * 512; int last = (q + 3) / 16;
+  LOOP for (int k = 0; k < 16; k++) { float2 o[12]; float w[3] = {0, 0, 0}; for (int j = 0; j < 12; j++) o[j] = 0;
+    LOOP for (int b = STRAND(lo, k); b <= last; b += 64) { int d = b + s * 16, ph = d % (cap / 16) * 2048; float a[12]; for (int j = 0; j < 12; j++) a[j] = 0;
+if (d <= last) LOOP for (int c = 0; c < 4; c++) { half2 z4[12]; for (int j = 0; j < 12; j++) z4[j] = as_half2(intel_sub_group_block_read_us2((global const ushort *)(Q + ((t + j / 3) * 24 + g * 3 + j % 3) * 128 + c * 32))); half8 k4[4]; for (int i = 0; i < 4; i++) k4[i] = RH8(K0 + ph + (c * 4 + i) * 128);
+        for (int j = 0; j < 12; j++) { a[j] += KQ(k4[0], z4[j], 0, 0); a[j] += KQ(k4[1], z4[j], 0, 8); a[j] += KQ(k4[2], z4[j], 1, 0); a[j] += KQ(k4[3], z4[j], 1, 8); } }
+      for (int u = 0; u < 4; u++) { int at = 1039 - q - u + d * 16, p = d * 16 + l - q - u; float m = p > 0 || (!full && p < -1023) ? 0.f : 1.f, e[3] = {-40, -40, -40}; if (at >= 0) { global const float *R = B + ((t + u) * 24 + g * 3) * 1056 + min(at, 1039); for (int j = 0; j < 3; j++) e[j] += RF1(R + j * 1056); }
+        for (int j = 0; j < 3; j++) a[u * 3 + j] = m * native_exp(mad(a[u * 3 + j], 0.08838834764f, e[j])); } intel_sub_group_block_write8((local uint *)(S + s * 192), as_uint8((float8)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]))); intel_sub_group_block_write4((local uint *)(S + s * 192 + 128), as_uint4((float4)(a[8], a[9], a[10], a[11]))); barrier(CLK_LOCAL_MEM_FENCE);
+      LOOP for (int m = 0; m < 4 && b + m * 16 <= last; m++) { float8 y8 = as_float8(intel_sub_group_block_read8((local const uint *)(S + m * 192))); float4 y4 = as_float4(intel_sub_group_block_read4((local const uint *)(S + m * 192 + 128))); float x[12] = {y8.s0, y8.s1, y8.s2, y8.s3, y8.s4, y8.s5, y8.s6, y8.s7, y4.s0, y4.s1, y4.s2, y4.s3};
+        for (int j = 0; j < 3; j++) w[j] += x[s * 3 + j]; global const half *V = V0 + (b + m * 16) % (cap / 16) * 2048; half8 v[4]; for (int i = 0; i < 4; i++) v[i] = RH8(V + i * 128);
+#define V2(i, e, f) { float2 y = convert_float2(v[i].s##f); for (int j = 0; j < 12; j++) o[j] += sub_group_broadcast(x[j], i * 4 + e) * y; }
+        V2(0, 0, 01) V2(0, 1, 23) V2(0, 2, 45) V2(0, 3, 67) V2(1, 0, 01) V2(1, 1, 23) V2(1, 2, 45) V2(1, 3, 67) V2(2, 0, 01) V2(2, 1, 23) V2(2, 2, 45) V2(2, 3, 67) V2(3, 0, 01) V2(3, 1, 23) V2(3, 2, 45) V2(3, 3, 67) } barrier(CLK_LOCAL_MEM_FENCE); }
+    for (int j = 0; j < 12; j++) sum[j] += o[j]; for (int j = 0; j < 3; j++) z[j] += sub_group_reduce_add(w[j]); }
+  if (l < 3) S[s * 3 + l] = 1 / z[l]; barrier(CLK_LOCAL_MEM_FENCE);
+  for (int j = 0; j < 12; j++) { int u = t + j / 3, d = (g * 3 + j % 3) * 128 + s * 32; float2 y = as_float2(intel_sub_group_block_read2((global const uint *)(Y + u * ROWS + R_G + d))); intel_sub_group_block_write_us2((global ushort *)(O + u * 3072 + d), as_ushort2(convert_half2(sum[j] * (S[j] / (1 + exp(-y)))))); }
+}
 #endif
 #ifndef BIG
 // attention output -> residual part, then the expert input

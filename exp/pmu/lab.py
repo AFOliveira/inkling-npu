@@ -19,7 +19,7 @@ class Shared:
         if k not in s.v: s.v[k] = s.L.g_view(p, n, how)
         return s.v[k]
 one = Shared(lib()); gpu.library = lambda: one
-base = gpu.GpuEngine("models/i4cw", 1024, draft=False); z = np.load("cache/trace.npz"); ids, ref = z["ids"].tolist(), z["logits"]; pc = time.perf_counter; made = {}
+base = gpu.GpuEngine("models/i4cw", 12288, draft=False); z = np.load("cache/trace.npz"); ids, ref = z["ids"].tolist(), z["logits"]; pc = time.perf_counter; made = {}
 def load(name):
     """an engine that shares the weights of `base` but has its own kernels, commands and small buffers"""
     d = ROOT + "/src" if name == "src" else f"{D}/v/{name}"; pick = lambda f: d + "/" + f if os.path.exists(d + "/" + f) else ROOT + "/src/" + f

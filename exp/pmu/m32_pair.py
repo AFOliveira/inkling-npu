@@ -1,6 +1,8 @@
-# loss of versions on ~4,500 held-out tokens, token by token against the first one. args: versions
+# loss of versions on ~4,500 held-out tokens, token by token against the first one. args: versions, or set2 first for other texts
 from tokenizers import Tokenizer; import re; tk = Tokenizer.from_file("models/src/tokenizer.json"); src = open("exp/pmu/m17_pair.py").read(); m_ = lambda n: re.search(n + r' = """(.*?)"""', src, re.S).group(1); AP = open("/usr/lib/python3.12/argparse.py").read(); LT = open("cache/long.txt").read()
-texts = [LT[:3200], LT[8000:11200], LT[14000:17200], open("/usr/lib/python3.12/heapq.py").read()[5200:8400], AP[20000:23200], AP[60000:63200], m_("pt"), m_("ma"), open("src/gpu.c").read()[2000:4600]]; seq = [tk.encode(x).ids for x in texts]; seq = [q[:min(577, (len(q) - 1) // 64 * 64 + 1)] for q in seq]
+texts = [LT[:3200], LT[8000:11200], LT[14000:17200], open("/usr/lib/python3.12/heapq.py").read()[5200:8400], AP[20000:23200], AP[60000:63200], m_("pt"), m_("ma"), open("src/gpu.c").read()[2000:4600]]; 
+if args[0] == "set2": args = args[1:]; R_ = lambda f, a: open("/usr/lib/python3.12/" + f).read()[a:a + 3200]; texts = [LT[4000:7200], LT[22000:25200], LT[30000:33200], R_("json/decoder.py", 3000), R_("tarfile.py", 30000), R_("statistics.py", 6000), R_("subprocess.py", 9000), R_("typing.py", 40000), R_("ast.py", 20000)]
+seq = [tk.encode(x).ids for x in texts]; seq = [q[:min(577, (len(q) - 1) // 64 * 64 + 1)] for q in seq]
 def run(e):
     for q in seq:
         e.reset()

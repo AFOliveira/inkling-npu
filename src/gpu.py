@@ -130,7 +130,7 @@ class GpuEngine(R.Engine):
             if s.grab:                                                       # for convert_int4.py: the inputs of the big matrices
                 if v == 0: s.seen = {p: s.buf((48, MT, n), h2) for p, n in (("q", H), ("k", H), ("v", H), ("o", 3072))}
                 for k, p in enumerate("qkv"): add("grab", (X + k * multi * MT * H * 2, a_(s.seen[p][v]), i(H)), H // 8, 1, 16)
-            add("qkv", (Y, SK, FB, HB, Q, KR, VR, KC, VC, B, U, i(full), i(cap)), 64 * 16, 1, 16); [(s.L.g_use(p), add(k, (Q, KC, VC, B, SK, Y, O, U, i(full), i(cap), loc(n * 400)), n * 16, 8, n * 16, lo=a, hi=b)) for p, k, n, a, b in ((s.main, "attn", 16, 1, 8), (s.big, "attn8", 8, 9, MT))]; s.L.g_use(s.main)
+            add("qkv", (Y, SK, FB, HB, Q, KR, VR, KC, VC, B, U, i(full), i(cap)), 64 * 16, 1, 16); s.L.g_use(s.big); a = (Q, KC, VC, B, SK, Y, O, U, i(full), i(cap)); add("attn1", (*a, loc(16 * 400)), 16 * 16, 8, 16 * 16, hi=39); add("attn4", (*a, loc(768)), 4 * 16, 8, 4 * 16, 4, lo=40); s.L.g_use(s.main)
             if s.grab: add("grab", (O, a_(s.seen["o"][v]), i(3072)), 3072 // 8, 1, 16)
             each("out4", (AW, O, AY, U), H // 4 * 16, 1, 16, 8)
             add("route", (HS, HN, FB, AY, AR, PART, X, XE, GX, GS, U, blk, cfg, i(bound), i(loop), loc(18 * 16)), wide, 1, wide); gates(3, 1); two("router", HV, HB, 4, (X, RO), 128 * 16, 1, 16); add("pick", (RO, FB, ID, WT, P, U), 16, 1, 16); add("plan", (ID, P, U, loc(4)), 64, 0, 64, lo=2, hi=8); add("plan_many", (ID, P, U, loc(272)), 512, 0, 512, lo=9, hi=64); add("plan_many", (ID, P, U, loc(272)), 1024, 0, 1024, lo=65)
