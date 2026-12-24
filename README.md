@@ -36,11 +36,13 @@ runs each, mean (`exp/pmu/e2e.py`, `m33_copy.py`, `m44_read.py`).
   `exp/pmu/m45_loss.py`). For scale: a file in which 3 bytes per million differ already changes 1.9% of them, because experts are often nearly tied. The attention matrices and the output layer went from INT8 to INT4; the inputs of experts and attention, the queries, keys and values to 8 bits.
 - **Against the original weights** (250 mixed tokens): same most likely token 95.2%, KL 0.026, loss 1.160 against 1.173 (`exp/pmu/m46_orig.py`). No standard benchmark has been run.
 - **Heat sets the pace:** in long runs the chip is at its long-term power limit almost all the time and the GPU runs at 1.3-1.7 of 2.25 GHz.
-- **Desktop:** 660 frames of 2560x1600 drawn at 60 per second while generating: none late, worst 5.4 ms (`exp/g14_frames.c`). Games and other heavy GPU programs were not tested.
+- **Desktop:** 2,160 frames of 2560x1600 drawn at 60 per second while the model works: none late. Worst 6.3 ms while writing, 13.2 ms while reading a prompt (`exp/g14_frames.c`).
+  Games and other heavy GPU programs were not tested.
 - **Guessing** pays on code and maths, less in chat, and hardly in Portuguese, because the draft model rarely guesses it right; there it is tried less and less often.
 - **Exactness:** the logits are identical to the bit however tokens are grouped into batches, also with wrong guesses in between (`src/check_exact.py`; beyond 8,192 tokens `src/check_far.py`). Guessing cannot change a greedy answer.
-- **Recall:** finds a fact at the start of 3,952 tokens of prose. It misses one at 146 tokens when the fact looks out of place in a technical text and thinking is off (`--effort low` finds it).
-  That comes from the compressed weights: the original ones favour the right answer 58% to 26%, ours the wrong one 67% to 17%, on GPU and NPU alike (`exp/g20_prompt.py`, `exp/g21_official.py`).
+- **Finding facts in long texts:** weak without thinking. Of three facts hidden in 2,000 to 16,000 tokens it found 2, 2, 1 and 1; with `--effort low` 3, 2 and 2 (2,000 to 8,000). What it
+  missed it had often seen, but took for a distractor. The version before answers all nine questions up to 8,000 tokens the same way (`exp/pmu/m47_recall.py`). In one short case the
+  compressed weights were the cause: the original ones favour the right answer 58% to 26%, ours the wrong one 67% to 17% (`exp/g20_prompt.py`, `exp/g21_official.py`).
 
 ## Inside pi and OpenCode (`src/serve.py`)
     inkling serve
@@ -81,7 +83,7 @@ Findings (tools and all tests: `exp/pmu/`, `log.jsonl`; GPU time stamps, clocks 
 - A dependent kernel costs 35 us in an in-order queue and 1-3 us in an out-of-order queue with explicit barriers. With 700 kernels per token that decides everything.
 - FP16 sums made results depend on the batching, enough to tip a near-tie between experts (KL up to 2 on one token). Sums that are not integers are FP32 and in a fixed order.
 - Did not help: prefetch instructions, other threads reading ahead (weights or caches), merging small kernels, 16 pairs or 8 rows per pass, INT4 loop gates (+0.003 loss for 2%), the
-  "performance" power profile, asking the kernel to compact memory first.
+  "performance" power profile, asking the kernel to compact memory first. Leaving out experts with little weight is not worth trying: only 5% of the choices weigh less than 5%.
 - Only about 3 of 14 GB end up on 2 MB pages when memory is fragmented. More would probably help a little; a fresh boot should give more (not tested).
 
 ## How the NPU version works (`--npu-only`)
@@ -109,7 +111,7 @@ Findings (tools and all tests: `exp/pmu/`, `log.jsonl`; GPU time stamps, clocks 
 - Hidden states reach about 320, so squaring them overflows FP16.
 
 ## Not included
-Image input. On the NPU alone also contexts above 8,192 tokens. On the GPU they follow the official scaling (compared with its module), and two facts were found again in 11,848 tokens; above that nothing was tested.
+Image input. On the NPU alone also contexts above 8,192 tokens. On the GPU they follow the official scaling (compared with its module), and facts were found again in up to 16,000 tokens; above that nothing was tested.
 
 ## Rebuild
     gcc -O3 -march=native -shared -fPIC -o src/libquant.so src/quant.c -lm
