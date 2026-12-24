@@ -10,7 +10,7 @@
 #include <sys/prctl.h>
 typedef void *(*alloc_fn)(cl_context, const intptr_t *, size_t, cl_uint, cl_int *); typedef void *(*alloc_dev_fn)(cl_context, cl_device_id, const intptr_t *, size_t, cl_uint, cl_int *); typedef cl_int (*setptr_fn)(cl_kernel, cl_uint, const void *);
 static cl_platform_id pf; static cl_device_id dev; static cl_context ctx; static cl_command_queue q, qp; static cl_program prog; static alloc_fn host_alloc; static alloc_dev_fn dev_alloc; static setptr_fn setptr;
-typedef struct { cl_kernel k; size_t gx, gy, lx; int name, alone, per, lo, hi, off; } Cmd; static Cmd *cmds; static int nc, cap; static char names[64][32], msg[65536]; static int nn; static double ms[64]; static cl_event *ev; static cl_ulong *span;
+typedef struct { cl_kernel k; size_t gx, gy, lx; int name, alone, per, lo, hi, off; } Cmd; static Cmd *cmds; static int nc, cap; static char names[128][32], msg[65536]; static int nn; static double ms[128]; static cl_event *ev; static cl_ulong *span;
 const char *g_msg(void) { return msg; }
 static int fail(const char *w, cl_int e) { snprintf(msg, sizeof msg, "%s: OpenCL error %d", w, e); return -1; }
 int g_program(const char *src, const char *opts, const char *cache);

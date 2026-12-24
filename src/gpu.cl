@@ -201,6 +201,7 @@ SG kernel void qkv(global const float *Y, global const float *SK, global const f
     RB(0) RB(1) RB(2) RB(3) RB(4) RB(5) RB(6) RB(7) RB(8) RB(9) RB(10) RB(11) RB(12) RB(13) RB(14) RB(15)
     for (int c = max(0, 1023 - p) & ~127; c < 1024; c += 128) { float8 a = 0; for (int k = 0; k < 16; k++) a += rb[k] * F8(RH8(HB + RP + k * 1024 + c)); WF8(B + (t * 24 + h) * 1056 + 16 + c, a); } }
 }
+#endif
 // one token, one key head, its three query heads. Keys are stored [block of 16 positions][128][16], values [position][128]
 // The caches are cut into 16 strands of blocks. 16 threads take one each, 8 threads two after another; both add strand k to k + 8 first and then k = 0..7, so that
 // the sums come out the same to the bit whatever the batch size
@@ -221,8 +222,12 @@ SG kernel void qkv(global const float *Y, global const float *SK, global const f
   for (int j = 0; j < 3; j++) { float z = exp(SK[t * 88 + g * 3 + j] - 40); for (int k = 0; k < 8; k++) z += NS == 8 ? S[k * 400 + 384 + j] : S[k * 400 + 384 + j] + S[k * 400 + 3584 + j]; tot[j] = 1 / z; } \
   for (int c = s; c < 24; c += NS) { float v = 0; for (int k = 0; k < 8; k++) v += NS == 8 ? S[k * 400 + c * 16 + l] : S[k * 400 + c * 16 + l] + S[k * 400 + 3200 + c * 16 + l]; int d = (g * 3 + c / 8) * 128 + (c & 7) * 16 + l; v *= tot[c / 8] / (1 + exp(-Y[t * ROWS + R_G + d])); O[t * 3072 + d] = convert_half(v); } \
 }
-ATTN(attn, 16)
+#ifdef BIG
 ATTN(attn8, 8)
+#else
+ATTN(attn, 16)
+#endif
+#ifndef BIG
 // attention output -> residual part, then the expert input
 SG kernel void route(global const float *HS, global const float *HN, global const float *FB, global const float *AY, global half *AR, global float *PART, global half *X, global char *XE, global float *GX, global float *GS, global const int *U, int4 blk, int4 cfg, int bound, int loop, local float *S) {
   int t = get_group_id(1), s = get_sub_group_id(), l = L, pos = U[1], n = cfg.x, id[5] = {blk.x, blk.y, blk.z, blk.w, 0}; float a[8], b[2]; if (bound) id[n++] = cfg.y;
