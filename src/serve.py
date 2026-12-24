@@ -119,7 +119,7 @@ class Model:
         e.rewind(live); s.toks = s.toks[:e.n]; return e.n
     def read(s, ids, stops, alive):
         """run the tokens that are not in the caches yet; returns the logits after the last one"""
-        e = s.e; size = 64 if s.gpu else 128; stops = sorted(p for p in stops if p > e.n) + [len(ids)]; y = None
+        e = s.e; size = 128; stops = sorted(p for p in stops if p > e.n) + [len(ids)]; y = None
         while e.n < len(ids):
             alive(); p = next(p for p in stops if p > e.n); n = min(size, p - e.n); y = e.forward(ids[e.n:e.n + n].tolist(), e.n + n == len(ids), raw=True); s.toks = ids[:e.n]
             if e.n in stops[:-1] or e.n % 256 == 0: e.mark()

@@ -210,25 +210,28 @@ void pack_experts(const uint8_t *e, uint8_t *o, long n) {
 }
 // INT4 rows for the GPU, by fours: a block of 256 columns (128 bytes) of each of the 4 rows in turn, then 4 x cols / 48 fp16 scales. The kernels read a block as 16-bit
 // words; word k * 16 + l holds columns (j * 4 + k) * 16 + l in its nibbles j = 0..3. A scale belongs to lane l of the 16 GPU lanes over 3 blocks.
+// lanes: for the kernels with integer dot products, 32-bit words instead, so that the 8 columns of a word share a scale: word k * 16 + l holds in byte j the columns
+// (k * 4 + j) * 16 + l (low nibble) and 128 more (high)
 // x: one row's nibbles (-8..7), s: its scales, each to be multiplied with sc
-static void int4_put(const int8_t *x, const float *s, float sc, long r, long cols, uint8_t *out) {
+static void int4_put(const int8_t *x, const float *s, float sc, long r, long cols, int lanes, uint8_t *out) {
   uint8_t *p = out + r / 4 * (2 * cols + 4 * cols / 48 * 2), *o = p + (r & 3) * 128; uint16_t *z = (uint16_t *)(p + 2 * cols) + (r & 3) * cols / 48;
   for (long g = 0; g < cols / 48; g++) z[g] = _cvtss_sh(s[g] * sc, 0);
-  for (long b = 0; b < cols / 256; b++, x += 256, o += 512) for (int c = 0; c < 64; c++) { o[2 * c] = (x[c] & 15) | (x[c + 64] & 15) << 4; o[2 * c + 1] = (x[c + 128] & 15) | (x[c + 192] & 15) << 4; }
+  for (long b = 0; b < cols / 256; b++, x += 256, o += 512) if (lanes) for (int q = 0; q < 8; q++) for (int l = 0; l < 16; l++) o[q / 4 * 64 + l * 4 + q % 4] = (x[q * 16 + l] & 15) | (x[128 + q * 16 + l] & 15) << 4;
+    else for (int c = 0; c < 64; c++) { o[2 * c] = (x[c] & 15) | (x[c + 64] & 15) << 4; o[2 * c + 1] = (x[c + 128] & 15) | (x[c + 192] & 15) << 4; }
 }
 // nibbles q [rows][cols] with their scales s [rows][cols / 48] and a scale sc per row, in that order
-void int4_pack(const int8_t *q, const float *s, const float *sc, long rows, long cols, uint8_t *out) {
-  _Pragma("omp parallel for num_threads(12)") for (long r = 0; r < rows; r++) int4_put(q + r * cols, s + r * (cols / 48), sc[r], r, cols, out);
+void int4_pack(const int8_t *q, const float *s, const float *sc, long rows, long cols, int lanes, uint8_t *out) {
+  _Pragma("omp parallel for num_threads(12)") for (long r = 0; r < rows; r++) int4_put(q + r * cols, s + r * (cols / 48), sc[r], r, cols, lanes, out);
 }
 // INT8 rows -> the same by plain rounding, with the best of 12 scales by squared error
-void int4_rows(const int8_t *w, const float *sc, long rows, long cols, uint8_t *out) {
+void int4_rows(const int8_t *w, const float *sc, long rows, long cols, int lanes, uint8_t *out) {
 #pragma omp parallel for num_threads(12)
   for (long r = 0; r < rows; r++) { const int8_t *x = w + r * cols; int8_t y[3072]; float s[64];
     for (int m = 0; m < cols / 768; m++) for (int l = 0; l < 16; l++) { int c[48], n = 0, top = 1; for (int b = 0; b < 3; b++) for (int h = 0; h < 2; h++) for (int k = 0; k < 8; k++) c[n++] = (m * 3 + b) * 256 + h * 128 + k * 16 + l;
       for (int i = 0; i < 48; i++) { int a = abs(x[c[i]]); if (a > top) top = a; }
       float best = 1e30f, z = 1; for (int k = 0; k < 12; k++) { float t = top / 7.5f * (1 - .05f * k), q = 1 / t, e = 0; for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] * q); v = v < -8 ? -8 : v > 7 ? 7 : v; float d = v * t - x[c[i]]; e += d * d; } if (e < best) { best = e; z = t; } }
       s[m * 16 + l] = z; for (int i = 0; i < 48; i++) { float v = rintf(x[c[i]] / z); y[c[i]] = v < -8 ? -8 : v > 7 ? 7 : (int)v; } }
-    int4_put(y, s, sc[r], r, cols, out); }
+    int4_put(y, s, sc[r], r, cols, lanes, out); }
 }
 
 // the draft's INT4 rows (columns in order, low nibble first) -> pairs of rows for d_rows: 128 bytes of one (columns 0-127 low, 128-255 high), 128 of the other

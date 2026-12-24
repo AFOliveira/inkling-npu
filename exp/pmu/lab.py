@@ -28,7 +28,7 @@ def load(name):
     if key in made: made[key] = made.pop(key); return made[key]                # the one just used is thrown out last
     while len(made) >= 3: old = made.pop(next(k for k in made)); base.L.g_drop(*old.cmds); [base.L.g_free(p) for p in old.mine]
     sp = importlib.util.spec_from_file_location("gpu_" + key, py); m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); e = copy.copy(base); e.__class__ = m.GpuEngine; e.mine = []; al = base.L.g_alloc
-    o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={m.MT} -DRR={m.RR} -DFLOOR=8192 -DNVR=200060 {rd(d + '/opts')}"; t = pc(); e.ok(e.L.g_program(src.encode(), o.encode(), f"{D}/out/k_{key}.bin".encode())); buf = m.GpuEngine.buf
+    o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={m.MT} -DRR={m.RR} -DFLOOR=8192 -DNVR=200060 {rd(d + '/opts')}"; e.src, e.o, e.blob = src, o, f"{D}/out/k_{key}"; t = pc(); e.main = e.ok(e.L.g_program(src.encode(), o.encode(), f"{D}/out/k_{key}.bin".encode())); buf = m.GpuEngine.buf
     def track(shape, t=np.float32, host=True): r = buf(e, shape, t, host); e.mine.append(r.ctypes.data if host else r); return r
     e.buf = track
     if hasattr(m.GpuEngine, "prepare"): e.prepare()

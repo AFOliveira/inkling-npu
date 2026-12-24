@@ -23,15 +23,19 @@ int g_init(const char *src, const char *opts, const char *cache) {
   cl_queue_properties lo[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, CL_QUEUE_PRIORITY_KHR, CL_QUEUE_PRIORITY_LOW_KHR, 0}, pr[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE | CL_QUEUE_PROFILING_ENABLE, CL_QUEUE_PRIORITY_KHR, CL_QUEUE_PRIORITY_LOW_KHR, 0};
   q = clCreateCommandQueueWithProperties(ctx, dev, lo, &e); if (e) return fail("queue", e); qp = clCreateCommandQueueWithProperties(ctx, dev, pr, &e); if (e) return fail("queue", e);
   host_alloc = (alloc_fn)clGetExtensionFunctionAddressForPlatform(pf, "clHostMemAllocINTEL"); dev_alloc = (alloc_dev_fn)clGetExtensionFunctionAddressForPlatform(pf, "clDeviceMemAllocINTEL"); setptr = (setptr_fn)clGetExtensionFunctionAddressForPlatform(pf, "clSetKernelArgMemPointerINTEL"); if (!host_alloc || !dev_alloc || !setptr) return fail("no shared memory support", 0);
-  return g_program(src, opts, cache);
+  int r = g_program(src, opts, cache); return r < 0 ? r : 0;
 }
-int g_program(const char *src, const char *opts, const char *cache) {      // the kernels g_add() uses from now on; `cache` keeps the compiled form
+static int build(const char *src, const char *opts, const char *cache) {
   cl_int e; prog = 0;
   FILE *f = fopen(cache, "rb"); if (f) { fseek(f, 0, SEEK_END); size_t sz = ftell(f); rewind(f); unsigned char *b = malloc(sz); const unsigned char *cb = b; if (fread(b, 1, sz, f) == sz) { prog = clCreateProgramWithBinary(ctx, 1, &dev, &sz, &cb, 0, &e); if (e || clBuildProgram(prog, 1, &dev, opts, 0, 0)) prog = 0; } fclose(f); free(b); if (prog) return 0; }
   prog = clCreateProgramWithSource(ctx, 1, &src, 0, &e); if (e) return fail("program", e);
   e = clBuildProgram(prog, 1, &dev, opts, 0, 0); clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof msg, msg, 0); if (e) return -2;
   size_t sz; clGetProgramInfo(prog, CL_PROGRAM_BINARY_SIZES, sizeof sz, &sz, 0); unsigned char *b = malloc(sz); clGetProgramInfo(prog, CL_PROGRAM_BINARIES, sizeof b, &b, 0); if ((f = fopen(cache, "wb"))) { fwrite(b, 1, sz, f); fclose(f); } free(b); return 0;
 }
+// compiles the kernels g_add() uses from now on and returns their number, with which g_use() can go back to them; `cache` keeps the compiled form
+static cl_program progs[256]; static int np;
+int g_program(const char *src, const char *opts, const char *cache) { int e = build(src, opts, cache); if (e) return e; if (np == 256) return fail("too many programs", 0); progs[np] = prog; return np++; }
+void g_use(int i) { prog = progs[i]; }
 void *g_alloc(size_t n, int host) {                                 // host: also visible to the CPU
   cl_int e; void *p = host ? host_alloc(ctx, 0, n, 4096, &e) : dev_alloc(ctx, dev, 0, n, 4096, &e); if (e || !p) { fail("out of memory", e); return 0; }
   if (host) return p; cl_int (*fill)(cl_command_queue, void *, const void *, size_t, size_t, cl_uint, const cl_event *, cl_event *) = clGetExtensionFunctionAddressForPlatform(pf, "clEnqueueMemFillINTEL"); int z = 0; fill(q, p, &z, 4, n & ~3ul, 0, 0, 0); clFinish(q); return p;

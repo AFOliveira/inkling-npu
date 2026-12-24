@@ -19,5 +19,5 @@ for v in args:
 R = {v: {} for v in args}
 for i in range(14):
     for v in (args if i % 2 else args[::-1]):
-        for (T, l), k in C[v].items(): p = PS[T, l]; p[1] = p[2] = 0; p[64:72] = 0 if T == 1 else p[64:72]; L.g_run(k[0], k[1] + 1, 1, 1); sp = L.g_spans(); i > 1 and R[v].setdefault(T, []).append([(sp[2 * c + 1] - sp[2 * c]) / 1e3 for c in k])
+        for (T, l), k in C[v].items(): p = PS[T, l]; p[1:5] = 0; p[64:72] = 0 if T == 1 else p[64:72]; L.g_run(k[0], k[1] + 1, 1, 1); sp = L.g_spans(); i > 1 and R[v].setdefault(T, []).append([(sp[2 * c + 1] - sp[2 * c]) / 1e3 for c in k])
 for v in args: print(f"{v:14s} " + "   ".join(f"T={T}: up {a:.0f} us {ne * 2.654208e3 / a:.1f} GB/s, down {b:.0f} us {ne * 1.327104e3 / b:.1f} GB/s" for T, ne in TS for a, b in [np.median(np.array(R[v][T]), 0)]))

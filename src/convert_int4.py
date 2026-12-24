@@ -62,13 +62,13 @@ def rounded(W, X, block=128):
 def round_all():
     import runtime as R; from runtime import ptr; idx = json.load(open(P + "rest.json")); raw = np.memmap(P + "rest.bin", np.uint8, "r"); t0 = time.time(); I = {p: np.load(D + p + ".npy", mmap_mode="r") for p in "qkvou"}; pool = ThreadPoolExecutor(6)
     def get(k): o, d, sh = idx[k]; n = int(np.prod(sh)); return np.asarray(raw[o:o + n * np.dtype(d).itemsize].view(d)).reshape(sh)
-    def pack(W, sc, X, cols, step=1024):
-        x = list(pool.map(lambda a: rounded(W[a:a + step], X), range(0, len(W), step))); q, s = np.concatenate([y[0] for y in x]), np.concatenate([y[1] for y in x]); o = np.empty(len(W) // 4 * (2 * cols + cols // 12 * 2), np.uint8); sc = np.ascontiguousarray(sc, f32); R.LIB.int4_pack(ptr(q), ptr(s), ptr(sc), len(q), cols, ptr(o)); return o, (sum(y[2] for y in x) / sum(y[3] for y in x)) ** .5
+    def pack(W, sc, X, cols, step=1024, lanes=False):
+        x = list(pool.map(lambda a: rounded(W[a:a + step], X), range(0, len(W), step))); q, s = np.concatenate([y[0] for y in x]), np.concatenate([y[1] for y in x]); o = np.empty(len(W) // 4 * (2 * cols + cols // 12 * 2), np.uint8); sc = np.ascontiguousarray(sc, f32); R.LIB.int4_pack(ptr(q), ptr(s), ptr(sc), len(q), cols, int(lanes), ptr(o)); return o, (sum(y[2] for y in x) / sum(y[3] for y in x)) ** .5
     with open(P + "int4.bin.new", "wb") as f:
         E = []
         for l in range(24):
             rows = lambda *n: np.concatenate([get(f"{l}.{k}").reshape(-1, H) for k in n]); sc = R.attention_scales(get, l); e = []
-            for p, W, s in (("q", rows("Wq", "Wg", "Wr"), sc[:6528]), ("k", rows("Wk"), sc[6528:7552]), ("v", rows("Wv"), sc[7552:8576]), ("o", get(f"{l}.Wo").reshape(H, 3072), sc[8576:])): o, r = pack(W, s, Inputs(I[p][l]), W.shape[1]); f.write(o.data); e.append(r)
+            for p, W, s in (("q", rows("Wq", "Wg", "Wr"), sc[:6528]), ("k", rows("Wk"), sc[6528:7552]), ("v", rows("Wv"), sc[7552:8576]), ("o", get(f"{l}.Wo").reshape(H, 3072), sc[8576:])): o, r = pack(W, s, Inputs(I[p][l]), W.shape[1], lanes=p != "o"); f.write(o.data); e.append(r)
             E.append(e); print(f"\rlayer {l + 1} of 24, {time.time()-t0:.0f} s", end="", file=sys.stderr)
         W = np.zeros((NV + 2, H), np.int8); W[:NV] = get("Wu"); s = np.zeros(NV + 2, f32); s[:NV] = get("Wu.s")[:, 0] * 16; X = Inputs(I["u"]); e = []
         for a in range(0, NV + 2, 32768): o, r = pack(W[a:a + 32768], s[a:a + 32768], X, H, 4096); f.write(o.data); e.append(r)

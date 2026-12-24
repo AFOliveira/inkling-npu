@@ -1,7 +1,7 @@
 """The main model on the laptop's Arc iGPU, the draft model and the output layer on the NPU. Same interface as runtime.Engine."""
 import runtime as R, ctypes, glob, json, os, sys, time, numpy as np, openvino as ov, graphs as G
 from runtime import H, NV, LAYERS, TAPS, Draft, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
-HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN = 64, 128, 1088; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
+HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN = 128, 256, 1152; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
 AO, AZ, WZ = 2144 * 4992, 2144 * 4992 + 576 * 6656, 50015 * 4992      # INT4 with a scale per 48 columns: a layer's rows for query, gate, distance, key, value, then its output rows from AO on; the output layer
 def library():
     """Intel's OpenCL driver from driver/ (unpacked, not installed), else whatever the system has"""
@@ -46,7 +46,7 @@ class GpuEngine(R.Engine):
         """win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
         t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.grab = grab; s.prof = 0; s.pool = ThreadPoolExecutor(1)
         o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={MT} -DRR={RR} -DFLOOR=8192 -DNVR={NV + 2} {opts}"; src = open(HERE + "/gpu.cl").read(); import hashlib; s.tag = tag = hashlib.sha1((o + src).encode()).hexdigest()[:12]
-        s.ok(s.L.g_init(src.encode(), o.encode(), f"{path}/blobs/gpu_{tag}.bin".encode())); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
+        s.src, s.o, s.blob, s.main = src, o, f"{path}/blobs/gpu_{tag}", 0; s.ok(s.L.g_init(src.encode(), o.encode(), (s.blob + ".bin").encode())); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
         s.draft_table = np.load(path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None; s.load(path); t1 = time.time(); s.build(); s.reset(); kind = {"gpu": GpuDraft, "npu": Draft}.get(draft, GpuDraft); s.draft = kind(s, path + "/draft.npz") if s.draft_table else None; s.finals()
         if verbose: print(f"weights {t1-t0:.1f}s, graphs+buffers {time.time()-t1:.1f}s", file=sys.stderr)
     def ok(s, r):
@@ -79,8 +79,8 @@ class GpuEngine(R.Engine):
             print("models/i4cw/int4.bin is missing: using plain rounding, which is less accurate. python src/convert_int4.py makes it (about 15 minutes)", file=sys.stderr); f4 = path + "/int4_plain.bin"
             if not os.path.exists(f4):
                 with open(f4 + ".new", "wb") as f:
-                    def pack(w, c, cols): o = np.empty(len(w) // 4 * (2 * cols + cols // 12 * 2), np.uint8); w = np.ascontiguousarray(w); R.LIB.int4_rows(ptr(w), ptr(c), len(w), cols, ptr(o)); f.write(o.data)
-                    for l in range(24): c = R.attention_scales(get, l); pack(np.concatenate([np.asarray(get(f"{l}.{n}")).reshape(-1, H) for n in ("Wq", "Wg", "Wr", "Wk", "Wv")]), c[:8576].copy(), H); pack(np.asarray(get(f"{l}.Wo")).reshape(H, 3072), c[8576:].copy(), 3072)
+                    def pack(w, c, cols, lanes=False): o = np.empty(len(w) // 4 * (2 * cols + cols // 12 * 2), np.uint8); w = np.ascontiguousarray(w); R.LIB.int4_rows(ptr(w), ptr(c), len(w), cols, int(lanes), ptr(o)); f.write(o.data)
+                    for l in range(24): c = R.attention_scales(get, l); pack(np.concatenate([np.asarray(get(f"{l}.{n}")).reshape(-1, H) for n in ("Wq", "Wg", "Wr", "Wk", "Wv")]), c[:8576].copy(), H, True); pack(np.asarray(get(f"{l}.Wo")).reshape(H, 3072), c[8576:].copy(), 3072)
                     w = np.zeros((NV + 2, H), np.int8); w[:NV] = get("Wu"); c = np.zeros(NV + 2, np.float32); c[:NV] = get("Wu.s")[:, 0] * 16; pack(w, c, H)
                 os.replace(f4 + ".new", f4)
         jobs = [(path + "/experts.bin", exp[l]["offset"], 128 * ESZ, s.EW[l]) for l in range(24)]
@@ -95,8 +95,9 @@ class GpuEngine(R.Engine):
         def put(a): p = small[a.nbytes].pop(0) if small.get(a.nbytes) else D(a.nbytes); jobs.append((a, 0, a.nbytes, p)); return p
         s.ES, s.FB, s.HB = ([put(x) for x in a] for a in (ES, FB, HB)); s.fill(jobs)
     def build(s):
+        s.big = s.ok(s.L.g_program(s.src.encode(), (s.o + " -DBIG -cl-intel-256-GRF-per-thread").encode(), (s.blob + "b.bin").encode())); s.L.g_use(s.main)      # for more than 8 tokens: half the threads, twice the registers each
         F, h2 = np.float32, f16; D = lambda *a, t=F: s.buf(a, t, False); a_ = lambda x: x.ctypes.data; HS, HN, ID, WT = D(49, MT, H), D(49, MT, H), D(MT, 8, t=np.int32), D(MT, 8); s.IN, s.XH, s.LG = s.buf((MT, H)), s.buf((MT, H), h2), s.buf((8, NV + 2), h2); s.U, s.UL = s.buf((8,), np.int32), s.buf((8,), np.int32); s.FE = s.buf((MT, 4, H))    # U: tokens, position, guess, first token to read; UL: the same for the output layer
-        X, Y, SK, Q, B, O, AY, PART, XE, ZE, YE, P, GX, GS, GZ, RO = D(3, MT, H, t=h2), D(MT, 8576), D(MT, 88), D(MT, 3072, t=h2), D(MT, 24, 1056), D(MT, 3072, t=h2), D(MT, H), D(MT, H), D(MT, H, t=h2), D(MT * 8, 1152, t=h2), D(MT * 8, H), D(400 + MT * 8, t=np.int32), D(4, MT, 2, H), D(4, MT, 2), D(4, MT, 64), D(MT, 128)
+        XI = D(3, MT, 2496, t=np.int8); ZI = D(MT * 8, 1216, t=np.int8); X, Y, SK, Q, B, O, AY, PART, XE, ZE, YE, P, GX, GS, GZ, RO = D(3, MT, H, t=h2), D(MT, 8576), D(MT, 88), D(MT, 3072, t=h2), D(MT, 24, 1056), D(MT, 3072, t=h2), D(MT, H), D(MT, H), D(MT, H + 64, t=np.int8), D(MT * 8, 1152, t=h2), D(MT * 8, H), D(400 + MT * 8, t=np.int32), D(4, MT, 2, H), D(4, MT, 2), D(4, MT, 64), D(MT, 128)
         U = a_(s.U); s.first = s.L.g_count(); s.vis = []; s.kv = []; s.past = []; keep = []; wide = 18 * 16
         def I4(*v): a = np.array((*v, 0, 0, 0, 0)[:4], np.int32); keep.append(a); return ("4", a_(a))
         def add(name, args, gx, gy, lx, per=1, par=0, lo=1, hi=MT):
@@ -104,7 +105,7 @@ class GpuEngine(R.Engine):
         def each(name, *a, most=MT):                                         # one kernel per batch size up to 8: small ones start faster
             for n, lo, hi in ((1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (6, 5, 6), (8, 7, 8)): add(f"{name}_{n}", *a, lo=lo, hi=hi)
             if most > 8: add(name, *a, lo=9)
-        s.each = each; i = lambda x: ("i", int(x) % (1 << 64)); loc = lambda n: ("l", 4 * n); add("start", (a_(s.IN), HS, HN, loc(18 * 8)), wide, 1, wide)
+        s.each = each; i = lambda x: ("i", int(x) % (1 << 64)); loc = lambda n: ("l", 4 * n); add("start", (a_(s.IN), HS, HN, loc(18 * 16)), wide, 1, wide)
         def past(p, n):
             """p seen past the GPU cache. Weights are read once per batch, so in the cache they only push out what the next kernels need: their code and the states"""
             assert n >= 4 << 20, "the driver takes small blocks from a pool, and a view of one shows the start of the pool"; v = s.L.g_view(p, n, 1); assert v, s.L.g_msg().decode(); return ("m", v)
@@ -121,23 +122,24 @@ class GpuEngine(R.Engine):
             KR, VR, AR, MR, KC, VC = D(RR, 1024, t=h2), D(RR, 1024, t=h2), D(RR, H, t=h2), D(RR, H, t=h2), D(8, cap, 128, t=h2), D(8, cap, 128, t=h2); s.kv.append((KC, VC, cap, full)); s.past += [(KR, 2048), (VR, 2048), (AR, 2 * H), (MR, 2 * H)]
             def two(name, A, B, few, args, *shape, par=0): return add(name, (A, *args), *shape, 1, par, 1, few), add(name, (B, *args), *shape, 1, par, few + 1, MT)      # few tokens: past the cache; many share the weights: through it
             def gates(i0, n):
-                if loop: two("gate_down", HV, HB, 4, (GX, GS, GZ, i(i0), i(n)), 64 * 16, n, 16); two("gate_up", HV, HB, 4, (GX, GZ, i(i0), i(n)), 144 * 16, n, 16); add("gate_norm", (FB, GX, X, XE, i(i0), i(n), i(full), loc(18 * 8)), wide, n, wide)
+                if loop: two("gate_down", HV, HB, 4, (GX, GS, GZ, i(i0), i(n)), 64 * 16, n, 16); two("gate_up", HV, HB, 4, (GX, GZ, i(i0), i(n)), 144 * 16, n, 16); add("gate_norm", (FB, GX, XI, X, XE, i(i0), i(n), i(full), loc(18 * 16)), wide, n, wide)
             def fetch(what, n, v, par): add("fetch", (HN, s.FB[LAYERS[v]], HB, KC, VC, U, *plan[v], i(cap), i(what), P), n * 16, 1, 16, par=par)      # small data for the next kernels, while a big one runs
             if v == 0: fetch(0, 34, 0, 1)
-            c = add("pre", (HN, FB, X, GX, GS, blk, cfg, i(full), i(loop), loc(18 * 8)), wide, 3 if multi else 1, wide); gates(0, 3)
-            fetch(1, 132, v, 0); each("rows4", (AW, X, Y, U, i(multi)), 2144 * 16, 1, 16, 8, 1); two("rows16", HV, HB, 4, (X, SK), (88 if full else 24) * 16, 1, 16, par=1)
+            c = add("pre", (HN, FB, XI, X, GX, GS, blk, cfg, i(full), i(loop), loc(18 * 16)), wide, 3 if multi else 1, wide); gates(0, 3)
+            fetch(1, 132, v, 0); each("rows4", (AW, XI, Y, U, i(multi)), 2144 * 16, 1, 16, 8, 1, most=8); s.L.g_use(s.big); add("rows4m", (AW, XI, Y, U, i(multi)), 2144 * 16, 1, 16, 8, 1, lo=9); s.L.g_use(s.main); two("rows16", HV, HB, 4, (X, SK), (88 if full else 24) * 16, 1, 16, par=1)
             if s.grab:                                                       # for convert_int4.py: the inputs of the big matrices
                 if v == 0: s.seen = {p: s.buf((48, MT, n), h2) for p, n in (("q", H), ("k", H), ("v", H), ("o", 3072))}
                 for k, p in enumerate("qkv"): add("grab", (X + k * multi * MT * H * 2, a_(s.seen[p][v]), i(H)), H // 8, 1, 16)
             add("qkv", (Y, SK, FB, HB, Q, KR, VR, KC, VC, B, U, i(full), i(cap)), 64 * 16, 1, 16); [add("attn" if n == 16 else "attn8", (Q, KC, VC, B, SK, Y, O, U, i(full), i(cap), loc(n * 400)), n * 16, 8, n * 16, lo=a, hi=b) for n, a, b in ((16, 1, 4), (8, 5, MT))]
             if s.grab: add("grab", (O, a_(s.seen["o"][v]), i(3072)), 3072 // 8, 1, 16)
             each("out4", (AW, O, AY, U), H // 4 * 16, 1, 16, 8)
-            add("route", (HS, HN, FB, AY, AR, PART, X, XE, GX, GS, U, blk, cfg, i(bound), i(loop), loc(18 * 8)), wide, 1, wide); gates(3, 1); two("router", HV, HB, 4, (X, RO), 128 * 16, 1, 16); add("pick", (RO, FB, ID, WT, P, U), 16, 1, 16); add("plan", (ID, P, U, loc(4)), 64, 0, 64, lo=2, hi=8); add("plan", (ID, P, U, loc(4)), 512, 0, 512, lo=9)
+            add("route", (HS, HN, FB, AY, AR, PART, X, XE, GX, GS, U, blk, cfg, i(bound), i(loop), loc(18 * 16)), wide, 1, wide); gates(3, 1); two("router", HV, HB, 4, (X, RO), 128 * 16, 1, 16); add("pick", (RO, FB, ID, WT, P, U), 16, 1, 16); add("plan", (ID, P, U, loc(4)), 64, 0, 64, lo=2, hi=8); add("plan", (ID, P, U, loc(4)), 512, 0, 512, lo=9, hi=64); add("plan", (ID, P, U, loc(4)), 1024, 0, 1024, lo=65)
             if v < 47: fetch(0, 34, v + 1, 0)
-            add("up1", (EV, ES, XE, ZE, P), 1024 * 16, 0, 16, 1, v < 47, 1, 1); add("down1", (EV, ES, ZE, YE, P), 1024 * 16, 0, 16, 1, 0, 1, 1)
-            for W, a, b in ((EV, 2, 8), (s.EW[l], 9, MT)): add("up", (W, ES, XE, ZE, P), 1024 * 16, 0, 16, 1, v < 47, a, b); add("down", (W, ES, ZE, YE, P), 1024 * 16, 0, 16, 1, 0, a, b)
-            e = add("merge", (YE, WT, FB, MR, PART, HS, HN, U, i(v + 1), loc(18 * 8)), wide, 1, wide); s.vis.append((c, e + 1))
-        t = {b: a for a, b in TAPS.items()}; s.end = add("finish", (HS, HN, s.FB[24], a_(s.FE), a_(s.XH), I4(*bl), I4(len(bl), 48), I4(t[0], t[1], t[2]), loc(18 * 8)), wide, 1, wide) + 1; s.add, s.spare, s.view = add, (X, Y, AY, PART), past
+            add("up1", (EV, ES, XE, ZE, P), 1024 * 16, 0, 16, 1, v < 47, 1, 1); add("act", (ZE, ZI), 8 * 16, 1, 16, lo=1, hi=1); add("down1", (EV, ES, ZI, YE, P), 1024 * 16, 0, 16, 1, 0, 1, 1)
+            for W, a, b, th, up, down, use in ((EV, 2, 8, 1024, "up", "down", s.main), (s.EW[l], 9, MT, 512, "upm", "downm", s.big)):
+                s.L.g_use(use); add(up, (W, ES, XE, ZE, P), th * 16, 0, 16, 1, v < 47, a, b); s.L.g_use(s.main); add("act", (ZE, ZI), 8 * 16, 1, 16, lo=a, hi=b); s.L.g_use(use); add(down, (W, ES, ZI, YE, P), th * 16, 0, 16, lo=a, hi=b); s.L.g_use(s.main)
+            e = add("merge", (YE, WT, FB, MR, PART, HS, HN, U, i(v + 1), loc(18 * 16)), wide, 1, wide); s.vis.append((c, e + 1))
+        t = {b: a for a, b in TAPS.items()}; s.end = add("finish", (HS, HN, s.FB[24], a_(s.FE), a_(s.XH), I4(*bl), I4(len(bl), 48), I4(t[0], t[1], t[2]), loc(18 * 16)), wide, 1, wide) + 1; s.add, s.spare, s.view = add, (X, Y, AY, PART), past
     def finals(s):
         """the output layer"""
         a_ = lambda x: x.ctypes.data; s.out = s.L.g_count(); s.each("log4", (s.view(s.WU, WZ), a_(s.XH), a_(s.LG), a_(s.UL)), WZ // 4992 * 16, 1, 16, 8, most=8)
