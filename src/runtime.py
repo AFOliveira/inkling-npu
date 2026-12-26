@@ -19,6 +19,7 @@ LIB.int4_pack.argtypes = [PTR, PTR, PTR, L, L, ctypes.c_int, PTR]
 LIB.likely.argtypes, LIB.draft_likely.argtypes = [PTR, L, PTR, L, ctypes.c_int, ctypes.c_int, PTR, PTR], [PTR] * 7 + [ctypes.c_int, ctypes.c_int, PTR, PTR]
 LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
 TAPS = {5: 0, 23: 1, 41: 2}                                                  # visits whose input states the draft model reads; its 4th input is the final norm output
+class NoRoom(RuntimeError): pass                                             # not enough memory for a longer conversation; what is there stays usable
 class Engine:
     BATCH, T1, COST, DRAFT, WIDE = 128, .2, (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46), .17, {}              # time for a batch of n tokens, and for a draft, relative to one token (measured)
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True):
@@ -220,6 +221,8 @@ class Engine:
                     for j, raw in enumerate(("ar", "m")): s.am[v, j] = np.concatenate([s.am0[v, j], D["o"][raw][:k]])[-3:]
         if s.draft: s.draft.add(S["feat"][:k], pos)
         s.n += k; s.time["host"] += time.perf_counter() - t
+    def most(s): return s.PF + 1
+    def fit(s, n): pass                                                       # here the caches have their full size from the start
     def prefill(s, toks, raw=False):
         toks = list(toks); out = None
         while toks: n = min(len(toks), CHUNK); out = s.forward(toks[:n], len(toks) == n, raw); toks = toks[n:]

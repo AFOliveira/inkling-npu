@@ -1,0 +1,20 @@
+# offline: how well do coarse copies of the output layer (1 or 2 bits per weight) rank the tokens, on recorded states? No GPU. args: record file, test states, what (x: main, xd: draft slots)
+import sys, numpy as np, time; f16 = np.float16; Z = np.load(sys.argv[1]); N = int(sys.argv[2]); what = sys.argv[3] if len(sys.argv) > 3 else "x"; H, NV = 2304, 200058; AZ, WZ = 2144 * 4992 + 576 * 6656, 50015 * 4992; rng = np.random.default_rng(0)
+A = Z[what].astype(np.float32) * 16; A = A.reshape(-1, 8, H)[:, 1:].reshape(-1, H) if what == "xd" else A; p = rng.permutation(len(A)); T, C = A[p[:N]], A[p[N:]]; mu = C.mean(0); rms = np.sqrt((A * A).mean(0)); s = np.sort(rms ** 2)[::-1]
+print(f"{len(A)} states; share of the squared size in the largest 1/16/64/256/576/1152 columns: " + " ".join(f"{s[:k].sum() / s.sum():.2f}" for k in (1, 16, 64, 256, 576, 1152)) + f"; share of the mean state {(mu * mu).sum() / (rms ** 2).sum():.2f}")
+raw = np.memmap("models/i4cw/int4.bin", np.uint8, "r", offset=24 * AZ, shape=(50015, 4992))
+def rows(a, b):
+    """rows 4a..4b as whole numbers -8..7 [n, 2304] and scales [n, 48], with the column's scale number"""
+    r = np.asarray(raw[a:b]); n = b - a; w = r[:, :4608].reshape(n, 9, 4, 64, 2).transpose(0, 2, 1, 3, 4).reshape(n * 4, 9, 64, 2); lo, hi = (w & 15).astype(np.int8), (w >> 4).astype(np.int8); q = np.concatenate([lo[..., 0], hi[..., 0], lo[..., 1], hi[..., 1]], 2).reshape(n * 4, H); q = np.where(q > 7, q - 16, q).astype(np.int8)
+    return q, r[:, 4608:].copy().view(f16).reshape(n * 4, 48).astype(np.float32)
+G = (np.arange(H) // 768) * 16 + np.arange(H) % 16; names = ["1 bit", "1 bit + mean", "2 bits", "2 bits + mean", "1 bit, 3 in 256 columns + mean"]; Y = np.zeros((1 + len(names), NV + 2, N), f16); big = np.zeros(H, bool); big[np.argsort(-rms)[:256]] = True; t0 = time.time(); size = []
+for a in range(0, 50015, 2048):
+    b = min(50015, a + 2048); q, z = rows(a, b); S = z[:, G]; W = q * S; Y[0, 4 * a:4 * b] = W @ T.T; h = q + .5
+    sg = np.where(q >= 0, 1, -1).astype(np.float32); al = np.stack([np.abs(h[:, G == g]).mean(1) for g in range(48)], 1)[:, G]; W1 = sg * al * S
+    sd = np.sqrt(np.stack([(h[:, G == g] ** 2).mean(1) for g in range(48)], 1))[:, G]; far = np.abs(h) > .98 * sd; m2 = lambda k: np.stack([(np.abs(h) * k)[:, G == g].sum(1) / np.maximum(1, k[:, G == g].sum(1)) for g in range(48)], 1)[:, G]; W2 = sg * np.where(far, m2(far), m2(~far)) * S; W3 = np.where(big, W, W1); size.append((np.linalg.norm(W - W1, axis=1) / np.linalg.norm(W, axis=1)).mean())
+    for i, (V, m) in enumerate(((W1, 0), (W1, 1), (W2, 0), (W2, 1), (W3, 1))): Y[i + 1, 4 * a:4 * b] = V @ T.T + (m * ((W - V) @ mu))[:, None]
+print(f"{time.time() - t0:.0f} s; what 1 bit loses: {np.mean(size):.2f} of a row's length"); Y = Y[:, :NV].astype(np.float32); E = Y[0]; o = np.argsort(-E, 0)[:1024]; top = np.take_along_axis(E, o, 0)
+print(f"exact logits: best {np.median(top[0]):.1f}, 2nd {np.median(top[1]):.1f}, 64th {np.median(top[63]):.1f}, 256th {np.median(top[255]):.1f}, 1024th {np.median(top[1023]):.1f}; spread over all rows {np.median(E.std(0)):.2f}")
+soft = np.tanh(top / 30) * 30; pr = np.exp((soft - soft[0]) / 1.); pr /= pr.sum(0); nuc = (np.cumsum(pr, 0) < .95).sum(0) + 1; print(f"tokens in the top 95% at temperature 1: median {np.median(nuc):.0f}, 90% {np.percentile(nuc, 90):.0f}, most {nuc.max()}")
+for i, n in enumerate(names):
+    V = Y[i + 1]; er = (V - E); r = np.sort(V, 0)[::-1]; rank = lambda k: np.array([(V[:, j] > V[o[:k[j], j], j].min()).sum() + 1 for j in range(N)]); one = np.ones(N, int); print(f"{n:32s} error {er.std():.2f} (largest {np.abs(er).max():.1f}, on the best 64 {np.take_along_axis(er, o[:64], 0).std():.2f}); place of the true best: median {np.median(rank(one)):.0f}, worst {rank(one).max()}; to have the 95%: worst {rank(nuc).max()}; best 16: worst {rank(one * 16).max()}, best 64: 90% {np.percentile(rank(one * 64), 90):.0f} worst {rank(one * 64).max()}, best 256: median {np.median(rank(one * 256)):.0f} worst {rank(one * 256).max()}", flush=True)

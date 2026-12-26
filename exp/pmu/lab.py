@@ -1,7 +1,7 @@
 """Test bench: keeps the weights loaded and compares versions of the kernels in turn, in one process, so that clocks and temperature hit both alike.
 python exp/pmu/lab.py serve            in the background; then per test
 python exp/pmu/lab.py NAME [BASE]      compares folder exp/pmu/v/NAME (gpu.cl, gpu.py; what is missing comes from src/) with BASE (default: src/)"""
-import os, sys, json, time, socket; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1"); ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); D = ROOT + "/exp/pmu"; SOCK = D + "/out/lab.sock"; LOG = D + "/log.jsonl"
+import os, sys, json, time, socket; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1"); os.environ.update(NEOReadDebugKeys="1", ReturnRawGpuTimestamps="1"); ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); D = ROOT + "/exp/pmu"; SOCK = D + "/out/lab.sock"; LOG = D + "/log.jsonl"
 if __name__ == "__main__" and sys.argv[1] != "serve":
     c = socket.socket(socket.AF_UNIX); c.connect(SOCK); c.sendall((json.dumps(sys.argv[1:]) + "\n").encode()); f = c.makefile(); [print(l, end="", flush=True) for l in f]; sys.exit()
 sys.path.insert(0, ROOT + "/src"); os.chdir(ROOT); import copy, glob, hashlib, importlib.util, traceback, numpy as np, gpu
@@ -14,6 +14,10 @@ class Shared:
     """the library with one uncached view per block of weights, shared by all versions: with new ones for every version, the 6th ran at half speed"""
     def __init__(s, L): s.__dict__.update(L=L, v={})
     def __getattr__(s, k): return getattr(s.L, k)
+    def g_spans(s):
+        """start and end of every kernel in ns of the GPU's own clock. The driver's usual times are shifted by a different 0.1-0.3 ms for every batch, too much to compare them with the counters"""
+        return (np.ctypeslib.as_array(s.L.g_spans(), (2 * s.L.g_count(),)).astype(np.float64) * (1e3 / 19.2)).astype(np.int64)
+    def g_times(s, b, n): raise RuntimeError("times() counts in clock ticks here: use g_spans()")
     def g_view(s, p, n, how):
         k = getattr(p, "value", p), n, how
         if k not in s.v: s.v[k] = s.L.g_view(p, n, how)

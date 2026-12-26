@@ -1,0 +1,400 @@
+--- a/src/gpu.c
++++ b/src/gpu.c
+@@ -55,6 +55,8 @@
+   for (int i = 0; kinds[i]; i++) { if (kinds[i] == 'p') e = setptr(c->k, i, (void *)v[i]); else if (kinds[i] == 'm') { cl_mem m = (cl_mem)v[i]; e = clSetKernelArg(c->k, i, sizeof m, &m); } else if (kinds[i] == 'i') { int x = v[i]; e = clSetKernelArg(c->k, i, 4, &x); } else if (kinds[i] == '4') e = clSetKernelArg(c->k, i, 16, (void *)v[i]); else e = clSetKernelArg(c->k, i, v[i], 0); if (e) { snprintf(msg, sizeof msg, "%s argument %d: %d", name, i, e); return -1; } }
+   int j = 0; while (j < nn && strcmp(names[j], name)) j++; if (j == nn) strncpy(names[nn++], name, 31); c->name = j; return nc++;
+ }
++// gives argument i of a recorded command another value: 'p' pointer, 'i' int
++int g_setarg(int c, int i, int kind, int64_t v) { int x = v; cl_int e = kind == 'p' ? setptr(cmds[c].k, i, (void *)v) : clSetKernelArg(cmds[c].k, i, 4, &x); return e ? fail(names[cmds[c].name], e) : 0; }
+ typedef cl_int (*copy_fn)(cl_command_queue, cl_bool, void *, const void *, size_t, cl_uint, const cl_event *, cl_event *);
+ int g_copy(void *to, const void *from, size_t n) { static copy_fn f; if (!f) f = (copy_fn)clGetExtensionFunctionAddressForPlatform(pf, "clEnqueueMemcpyINTEL"); cl_int e = f(q, CL_TRUE, to, from, n, 0, 0, 0); return e ? fail("copy", e) : 0; }
+ static struct { int a, b, T; double us; } seen[4096]; static struct { cl_event e; double t0; int k, a, b, T, profile; } sub[4]; static int ns; static double done_at;
+--- a/src/gpu.py
++++ b/src/gpu.py
+@@ -1,20 +1,25 @@
+ """The whole model on the laptop's Arc iGPU, the draft model included (draft="npu" puts that one on the NPU). Same interface as runtime.Engine."""
+ import runtime as R, ctypes, glob, json, os, sys, time, numpy as np, openvino as ov, graphs as G
+-from runtime import H, NV, LAYERS, TAPS, Draft, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
++from runtime import H, NV, LAYERS, TAPS, Draft, NoRoom, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
+ HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN, MOST = 256, 512, 1280, 32; ESZ = 3981312       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
+ AO, AZ, WZ = 2144 * 4992, 2144 * 4992 + 576 * 6656, 50015 * 4992      # INT4 with a scale per 48 columns: a layer's rows for query, gate, distance, key, value, then its output rows from AO on; the output layer
++START, RESERVE, KVB = 4096, 3 << 30, 2112      # the global layers' caches start with room for this many tokens and grow; memory always left to other programs; bytes per 16 positions of a head's keys or values
++class Cap(int): pass                                                         # a cache's size as a kernel argument that grow() changes later; v: the layer visit
++def available():
++    """bytes that programs can still get without swapping"""
++    return next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemAvailable")) * 1024
+ def library():
+     """Intel's OpenCL driver from driver/ (unpacked, not installed), else whatever the system has"""
+     if os.path.exists(DRV + "/root"):
+         icd = glob.glob(DRV + "/root/**/libigdrcl.so", recursive=True)[0]; os.makedirs(DRV + "/icd", exist_ok=True); open(DRV + "/icd/intel.icd", "w").write(icd + "\n"); os.environ["OCL_ICD_VENDORS"] = DRV + "/icd"
+         for n in ("libigdgmm.so.12", "libopencl-clang2.so.17", "libigc.so.2", "libigdfcl.so.2"): ctypes.CDLL(glob.glob(DRV + "/root/**/" + n, recursive=True)[0], ctypes.RTLD_GLOBAL)
+-    L = ctypes.CDLL(HERE + "/libgpu.so"); L.g_msg.restype = ctypes.c_char_p; L.g_alloc.restype = ctypes.c_void_p; L.g_alloc.argtypes = [ctypes.c_size_t, ctypes.c_int]; L.g_init.argtypes = L.g_program.argtypes = [ctypes.c_char_p] * 3; L.g_free.argtypes = [ctypes.c_void_p]; L.g_view.restype = ctypes.c_void_p; L.g_view.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]; L.g_spans.restype = ctypes.POINTER(ctypes.c_uint64); L.g_name.restype = ctypes.c_char_p; L.g_add.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p] + [ctypes.c_long] * 3 + [ctypes.c_int] * 4; L.g_copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]; L.g_times.argtypes = [ctypes.c_char_p, ctypes.c_int]; return L
++    L = ctypes.CDLL(HERE + "/libgpu.so"); L.g_msg.restype = ctypes.c_char_p; L.g_alloc.restype = ctypes.c_void_p; L.g_alloc.argtypes = [ctypes.c_size_t, ctypes.c_int]; L.g_init.argtypes = L.g_program.argtypes = [ctypes.c_char_p] * 3; L.g_free.argtypes = [ctypes.c_void_p]; L.g_view.restype = ctypes.c_void_p; L.g_view.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]; L.g_spans.restype = ctypes.POINTER(ctypes.c_uint64); L.g_name.restype = ctypes.c_char_p; L.g_add.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p] + [ctypes.c_long] * 3 + [ctypes.c_int] * 4; L.g_copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]; L.g_times.argtypes = [ctypes.c_char_p, ctypes.c_int]; L.g_setarg.argtypes = [ctypes.c_int] * 3 + [ctypes.c_int64]; return L
+ def open_engine(path, ctx_len=4096, gpu=True, **k):
+     """the GPU if there is a usable driver for it, else the NPU"""
+     if gpu:
+         try: return GpuEngine(path, ctx_len, **k)
+         except (OSError, RuntimeError) as e: print(f"GPU not available ({str(e)[:200]}), using the NPU", file=sys.stderr)
+-    return R.Engine(path, ctx_len, **k)
++    k.pop("win", None); return R.Engine(path, min(ctx_len, 8192), **k)
+ class GpuDraft(Draft):
+     """The draft model on the GPU. On the NPU it takes 13 ms instead of 3: between two drafts the NPU's clock falls to half, and tiny jobs do not keep it up"""
+     def graphs(d, z):
+@@ -43,7 +48,8 @@
+ class GpuEngine(R.Engine):
+     BATCH, T1, COST, DRAFT, WIDE = MT, .043, (1, 1.26, 1.48, 1.67, 1.82, 1.93, 2.12, 2.22), .24, {9: 2.75, 12: 3.05, 16: 3.33, 24: 4.1, 32: 4.8}      # exp/pmu/m35_cost.py; WIDE: larger batches, for repeated text
+     def __init__(s, path, ctx_len=4096, verbose=True, draft=True, opts="", win=WIN, grab=False):
+-        """win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
++        """ctx_len: the most tokens a conversation can have; memory for them is taken as it grows (17 KB per token).
++        win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
+         t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.grab = grab; s.prof = 0; s.pool = ThreadPoolExecutor(1)
+         o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={MT} -DRR={RR} -DFLOOR=8192 -DNVR={NV + 2} {opts}"; src = open(HERE + "/gpu.cl").read(); import hashlib; s.tag = tag = hashlib.sha1((o + src).encode()).hexdigest()[:12]
+         s.src, s.o, s.blob, s.main = src, o, f"{path}/blobs/gpu_{tag}", 0; s.ok(s.L.g_init(src.encode(), o.encode(), (s.blob + ".bin").encode()))
+@@ -97,16 +103,20 @@
+         s.ES, s.FB, s.HB = ([put(x) for x in a] for a in (ES, FB, HB)); s.fill(jobs)
+     def build(s):
+         s.big = s.ok(s.L.g_program(s.src.encode(), (s.o + " -DBIG -cl-intel-256-GRF-per-thread").encode(), (s.blob + "b.bin").encode())); s.L.g_use(s.main)      # for more than 8 tokens: half the threads, twice the registers each
+-        F, h2 = np.float32, f16; D = lambda *a, t=F: s.buf(a, t, False); a_ = lambda x: x.ctypes.data; HS, HN, ID, WT = D(49, MT, H), D(49, MT, H), D(MT, 8, t=np.int32), D(MT, 8); s.IN, s.XH, s.LG = s.buf((MT, H)), s.buf((MT, H), h2), s.buf((MOST, NV + 2), h2); s.U, s.UL = s.buf((8,), np.int32), s.buf((8,), np.int32); s.FE = s.buf((MT, 4, H))    # U: tokens, position, guess, first token to read; UL: the same for the output layer
++        F, h2 = np.float32, f16; D = lambda *a, t=F: s.buf(a, t, False); a_ = lambda x: x.ctypes.data; HS, HN, ID, WT = D(49, MT, H), D(49, MT, H), D(MT, 8, t=np.int32), D(MT, 8); s.cap = min(START, s.PF + 1); s.uses = {}; s.IN, s.XH, s.LG = s.buf((MT, H)), s.buf((MT, H), h2), s.buf((MOST, NV + 2), h2); s.U, s.UL = s.buf((8,), np.int32), s.buf((8,), np.int32); s.FE = s.buf((MT, 4, H))    # U: tokens, position, guess, first token to read; UL: the same for the output layer
+         XI = D(3, MT, 2496, t=np.int8); ZI = D(MT * 8, 1216, t=np.int8); X, Y, SK, Q, B, O, AY, PART, XE, ZE, YE, P, GX, GS, GZ, RO = D(3, MT, H, t=h2), D(MT, 8576), D(MT, 88), D(MT, 3072, t=h2), D(MT, 24, 1056), D(MT, 3072, t=h2), D(MT, H), D(MT, H), D(MT, H + 64, t=np.int8), D(MT * 8, 1152, t=h2), D(MT * 8, H), D(400 + MT * 8, t=np.int32), D(4, MT, 2, H), D(4, MT, 2), D(4, MT, 64), D(MT, 128)
+-        U = a_(s.U); s.first = s.L.g_count(); s.vis = []; s.kv = []; s.past = []; keep = []; wide = 18 * 16
++        U = a_(s.U); s.first = s.L.g_count(); s.vis = []; s.kv = []; s.past = []; keep = []; own = {}; wide = 18 * 16
+         def I4(*v): a = np.array((*v, 0, 0, 0, 0)[:4], np.int32); keep.append(a); return ("4", a_(a))
+         def add(name, args, gx, gy, lx, per=1, par=0, lo=1, hi=MT):
+-            args = [x if isinstance(x, tuple) else ("p", x) for x in args]; v = np.array([x[1] for x in args], np.uint64); return s.ok(s.L.g_add(name.encode(), "".join(x[0] for x in args).encode(), a_(v), gx, gy, lx, per, par, lo, hi))
++            args = [x if isinstance(x, tuple) else ("p", x) for x in args]; v = np.array([x[1] for x in args], np.uint64); c = s.ok(s.L.g_add(name.encode(), "".join(x[0] for x in args).encode(), a_(v), gx, gy, lx, per, par, lo, hi))
++            for j, (k, x) in enumerate(args):                                # remembers who uses a cache that can grow, and its size
++                w = (x.v, "cap") if isinstance(x, Cap) else own.get(x) if k == "p" else None
++                if w: s.uses.setdefault(w, []).append((c, j))
++            return c
+         def each(name, *a, most=MT):                                         # one kernel per batch size up to 8: small ones start faster
+             for n, lo, hi in ((1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (6, 5, 6), (8, 7, 8)): add(f"{name}_{n}", *a, lo=lo, hi=hi)
+             if most > 8: add(name, *a, lo=9)
+-        s.each = each; i = lambda x: ("i", int(x) % (1 << 64)); loc = lambda n: ("l", 4 * n); add("start", (a_(s.IN), HS, HN, loc(18 * 16)), wide, 1, wide)
++        s.each = each; i = lambda x: ("i", x if isinstance(x, Cap) else int(x) % (1 << 64)); loc = lambda n: ("l", 4 * n); add("start", (a_(s.IN), HS, HN, loc(18 * 16)), wide, 1, wide)
+         def past(p, n):
+             """p seen past the GPU cache. Weights are read once per batch, so in the cache they only push out what the next kernels need: their code and the states"""
+             assert n >= 4 << 20, "the driver takes small blocks from a pool, and a view of one shows the start of the pool"; v = s.L.g_view(p, n, 1); assert v, s.L.g_msg().decode(); return ("m", v)
+@@ -118,9 +128,12 @@
+             plan.append((I4(*bl), I4(len(bl), src, *(bank if 18 <= v < 42 else (0, 0)))))
+             if l % 6 == 0: bl.append(src)
+         for v, l in enumerate(LAYERS):
+-            full, bound, loop = l % 6 == 5, l % 6 == 0, 18 <= v < 42; multi = full or loop; blk, cfg = plan[v]; cap = s.PF + 1 if full else s.win
++            full, bound, loop = l % 6 == 5, l % 6 == 0, 18 <= v < 42; multi = full or loop; blk, cfg = plan[v]; cap = s.win
+             FB, HB, ES = s.FB[l], s.HB[l], s.ES[l]; AW, HV, EV = past(s.AW[l], AZ), past(HB, (1240 * H + 16384) * 2), past(s.EW[l], 128 * ESZ)
+-            KR, VR, AR, MR, KC, VC = D(RR, 1024, t=h2), D(RR, 1024, t=h2), D(RR, H, t=h2), D(RR, H, t=h2), *(a_(s.buf((8, cap // 16, 2112), np.uint8)) for _ in 'kv'); s.kv.append((KC, VC, cap, full)); s.past += [(KR, 2048), (VR, 2048), (AR, 2 * H), (MR, 2 * H)]
++            if full: cap = Cap(s.cap); cap.v = v
++            KR, VR, AR, MR, KC, VC = D(RR, 1024, t=h2), D(RR, 1024, t=h2), D(RR, H, t=h2), D(RR, H, t=h2), s.cache(cap), s.cache(cap)
++            if full: own[KC], own[VC] = (v, "K"), (v, "V")
++            s.kv.append((KC, VC, cap, full)); s.past += [(KR, 2048), (VR, 2048), (AR, 2 * H), (MR, 2 * H)]
+             def two(name, A, B, few, args, *shape, par=0): return add(name, (A, *args), *shape, 1, par, 1, few), add(name, (B, *args), *shape, 1, par, few + 1, MT)      # few tokens: past the cache; many share the weights: through it
+             def gates(i0, n):
+                 if loop: add("gate_down", (HV, GX, GS, GZ, i(i0), i(n)), 64 * 16, n, 16, 1, 0, 1, 4); add("gate_down", (HB, GX, GS, GZ, i(i0), i(n)), 64 * 16, n, 16, 1, 0, 5, 8); s.L.g_use(s.big); add("gate_down4", (HB, GX, GS, GZ, i(i0), i(n)), 16 * 16, n, 16, 4, 0, 9, MT); s.L.g_use(s.main); add("gate_up", (HV, GX, GZ, i(i0), i(n)), 144 * 16, n, 16, 1, 0, 1, 4); add("gate_up", (HB, GX, GZ, i(i0), i(n)), 144 * 16, n, 16, 1, 0, 5, 8); s.L.g_use(s.big); add("gate_up4", (HB, GX, GZ, i(i0), i(n)), 144 * 16, n, 16, 4, 0, 9, MT); s.L.g_use(s.main); add("gate_norm", (FB, GX, XI, X, XE, i(i0), i(n), i(full), loc(18 * 16)), wide, n, wide)
+@@ -141,6 +154,39 @@
+                 s.L.g_use(use); add(up, (W, ES, XE, ZE, P), th * 16, 0, 16, 1, v < 47, a, b); s.L.g_use(s.main); add("act", (ZE, ZI), 8 * 16, 1, 16, lo=a, hi=b); s.L.g_use(use); add(down, (W, ES, ZI, YE, P), th * 16, 0, 16, lo=a, hi=b); s.L.g_use(s.main)
+             e = add("merge", (YE, WT, FB, MR, PART, HS, HN, U, i(v + 1), loc(18 * 16)), wide, 1, wide); s.vis.append((c, e + 1))
+         t = {b: a for a, b in TAPS.items()}; s.end = add("finish", (HS, HN, s.FB[24], a_(s.FE), a_(s.XH), I4(*bl), I4(len(bl), 48), I4(t[0], t[1], t[2]), loc(18 * 16)), wide, 1, wide) + 1; s.add, s.spare, s.view = add, (X, Y, AY, PART), past
++    def cache(s, cap, used=0):
++        """keys or values of 8 heads for `cap` positions, set to zero except for the first `used` of each head. The driver hands out used memory as it is, and what happens to be a NaN there would spread"""
++        a = s.buf((8, cap // 16, KVB), np.uint8); a[:, used // 16:] = 0; return a.ctypes.data
++    def free(s, p): s.L.g_free(p)
++    def fit(s, n):
++        """room for n tokens in the caches of the global layers (the others are rings of a fixed size). They grow by at least an eighth, so that copying stays rare, one layer
++        visit at a time, so that little is there twice. If one of them gets no memory, the larger ones stay and nothing is lost. They only shrink when memory is short"""
++        top = s.PF + 1; assert n <= top, "context full"; n = max(n, s.n); up = lambda x, k: min(top, max(START, x + k - 1 & -k)); want = up(n + n // 8 + 2048, 4096)
++        if n <= s.cap and (s.cap - want < 32768 or available() > 2 * RESERVE): return
++        full = [v for v, x in enumerate(s.kv) if x[3]]; need = lambda c: s.cap * KVB + sum(max(0, c - s.kv[v][2]) * KVB for v in full)      # one visit has its old caches beside the new ones
++        if n > s.cap:
++            free = available() - RESERVE
++            if need(want) > free: want = up(n, 1024)
++            if need(want) > free: raise NoRoom(f"not enough memory for {n} tokens of context: that takes another {need(want) / 1e9:.1f} GB, and {max(0, free) / 1e9:.1f} GB are free beyond the {RESERVE >> 30} GB kept for other programs")
++        try:
++            for v in full:
++                if s.kv[v][2] < want or n <= s.cap: s.move(v, want)
++        except (AssertionError, RuntimeError) as e:
++            if min(s.kv[v][2] for v in full) < n: raise NoRoom(f"not enough memory for {n} tokens of context ({e})") from None
++        finally: s.cap = min(s.kv[v][2] for v in full)
++    def most(s):
++        """tokens a conversation can have with the memory there is now"""
++        return max(s.cap, min(s.PF + 1, s.cap + int(max(0, available() - RESERVE - s.cap * KVB) / (KVB * sum(x[3] for x in s.kv))) & ~1023))
++    def move(s, v, cap):
++        """visit v's keys and values into caches for `cap` positions"""
++        K, V, c, full = s.kv[v]; used = s.n + 15 & ~15; new = [s.cache(cap, used)]
++        try: new.append(s.cache(cap, used))
++        except AssertionError: s.free(new[0]); raise
++        for old, p in zip((K, V), new):
++            for h in range(8 if used else 0): s.copy(p + h * (cap // 16) * KVB, old + h * (c // 16) * KVB, used // 16 * KVB)
++        for k, kind, x in (("K", "p", new[0]), ("V", "p", new[1]), ("cap", "i", cap)):
++            for cmd, j in s.uses[v, k]: s.ok(s.L.g_setarg(cmd, j, ord(kind), x))
++        s.kv[v] = (*new, cap, full); s.free(K); s.free(V)
+     def finals(s):
+         """the output layer"""
+         a_ = lambda x: x.ctypes.data; s.out = s.L.g_count(); s.each("log4", (s.view(s.WU, WZ), a_(s.XH), a_(s.LG), a_(s.UL)), WZ // 4992 * 16, 1, 16, 8, most=8)
+@@ -159,10 +205,11 @@
+             for p, w in s.past:
+                 for j in (1, 2, 3): s.copy(o, p + (s.n - j & RR - 1) * w, w); o += w
+             if s.draft: s.draft.flush()
+-            s.marks[s.n] = a, s.draft and s.draft.ctx
++            s.marks = {q: m for q, m in s.marks.items() if s.held(q)}; s.marks[s.n] = a, s.draft and s.draft.ctx      # 2 MB each: only those that can still be used
++    def held(s, q): return q == s.n or (q >= s.base and max(0, q - 1023) >= s.hi - s.win)      # is everything a continuation after q tokens reads still there?
+     def reach(s, p):
+         """the latest position up to p that rewind() can go to"""
+-        ok = lambda q: q == s.n or (q >= s.base and max(0, q - 1023) >= s.hi - s.win); near = min(p, s.n)
++        ok = s.held; near = min(p, s.n)
+         if near and (near == s.n or (s.hi - near <= RR - 3 and ok(near))): return near
+         return max((q for q in s.marks if q <= p and ok(q)), default=0)
+     def rewind(s, p):
+@@ -182,7 +229,8 @@
+             for X in (K, V):
+                 for h in range(8):
+                     for u, v in runs:
+-                        if v > u: yield X + (h * c + u % c) * 2112, (v - u) * 2112
++                        if v > u: yield X + (h * c + u % c) * KVB, (v - u) * KVB
++    def size(s, p): return 3 * sum(w for _, w in s.past) + sum(n for _, n in s.pieces(p)) + (sum(t.byte_size for a in s.draft.kv for t in a) + 4 * H + 8 if s.draft else 0)      # bytes that save() writes
+     def save(s, f, p):
+         """the state after p tokens (a marked position) into an open file"""
+         a, ctx = s.marks[p]; f.write(a.data); b = np.empty(1 << 26, np.uint8); o = 0
+@@ -194,7 +242,7 @@
+         f.write(b[:o].data)
+         if s.draft: s.draft.save(f, p, ctx)
+     def restore(s, f, p):
+-        s.reset(); a = np.empty(3 * sum(w for _, w in s.past), np.uint8); full = lambda b: f.readinto(b.data) == b.nbytes or (_ for _ in ()).throw(OSError("saved state is cut short")); full(a); b = np.empty(1 << 26, np.uint8)
++        s.reset(); s.fit(p + 1); a = np.empty(3 * sum(w for _, w in s.past), np.uint8); full = lambda b: f.readinto(b.data) == b.nbytes or (_ for _ in ()).throw(OSError("saved state is cut short")); full(a); b = np.empty(1 << 26, np.uint8)
+         for q, n in s.pieces(p):
+             for k in range(0, n, len(b)): m = min(len(b), n - k); full(b[:m]); s.copy(q + k, b.ctypes.data, m)
+         ctx = s.draft.restore(f, p) if s.draft else None; s.marks[p] = a, ctx; s.hi = s.base = p; s.n = p + 1; s.rewind(p)
+@@ -216,7 +264,7 @@
+         for i in range(8, n, 8): s.UL[2] = i; s.head(i, min(n - i, 8))       # the output layer takes 8 at a time
+         s.UL[2] = 0; return s.LG[:n, :NV]
+     def start(s, toks, upto=None):
+-        n = len(toks); assert n <= MT and s.n + n <= s.PF + 1, "context full"; s.hi = max(s.hi, s.n + n); s.IN[:n] = s.emb[toks]; s.U[:2] = n, s.n; s.turn(n); s.at = time.perf_counter(); return s.ok(s.L.g_submit(s.first, s.end if upto is None else s.vis[upto][1], n, s.prof))
++        n = len(toks); assert n <= MT and s.n + n <= s.PF + 1, "context full"; s.n + n <= s.cap or s.fit(s.n + n); s.hi = max(s.hi, s.n + n); s.IN[:n] = s.emb[toks]; s.U[:2] = n, s.n; s.turn(n); s.at = time.perf_counter(); return s.ok(s.L.g_submit(s.first, s.end if upto is None else s.vis[upto][1], n, s.prof))
+     def turn(s, n):
+         if isinstance(s.draft, GpuDraft): s.draft.turn(s.draft.cc[:n], s.n)
+     def finish(s, t, n): s.ok(s.L.g_wait(t)); s.feat = s.FE[:n].copy(); s.now = n; s.time["gpu"] += time.perf_counter() - s.at; s.time["steps"] += 1
+@@ -226,7 +274,7 @@
+         if s.draft: s.draft.add(s.feat[:k], s.n)
+         s.n += k
+     def prefill(s, toks, raw=False):
+-        toks = list(toks); out = None
++        toks = list(toks); out = None; s.fit(s.n + len(toks))
+         while toks: n = min(len(toks), MT); out = s.forward(toks[:n], len(toks) == n, raw); toks = toks[n:]
+         return out
+     def times(s): b = ctypes.create_string_buffer(4096); s.L.g_times(b, 4096); return {k: float(v) for k, v in (x.split() for x in b.value.decode().splitlines())}
+--- a/src/runtime.py
++++ b/src/runtime.py
+@@ -19,6 +19,7 @@
+ LIB.likely.argtypes, LIB.draft_likely.argtypes = [PTR, L, PTR, L, ctypes.c_int, ctypes.c_int, PTR, PTR], [PTR] * 7 + [ctypes.c_int, ctypes.c_int, PTR, PTR]
+ LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
+ TAPS = {5: 0, 23: 1, 41: 2}                                                  # visits whose input states the draft model reads; its 4th input is the final norm output
++class NoRoom(RuntimeError): pass                                             # not enough memory for a longer conversation; what is there stays usable
+ class Engine:
+     BATCH, T1, COST, DRAFT, WIDE = 128, .2, (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46), .17, {}              # time for a batch of n tokens, and for a draft, relative to one token (measured)
+     def __init__(s, path, ctx_len=4096, verbose=True, draft=True):
+@@ -220,6 +221,8 @@
+                     for j, raw in enumerate(("ar", "m")): s.am[v, j] = np.concatenate([s.am0[v, j], D["o"][raw][:k]])[-3:]
+         if s.draft: s.draft.add(S["feat"][:k], pos)
+         s.n += k; s.time["host"] += time.perf_counter() - t
++    def most(s): return s.PF + 1
++    def fit(s, n): pass                                                       # here the caches have their full size from the start
+     def prefill(s, toks, raw=False):
+         toks = list(toks); out = None
+         while toks: n = min(len(toks), CHUNK); out = s.forward(toks[:n], len(toks) == n, raw); toks = toks[n:]
+--- a/src/serve.py
++++ b/src/serve.py
+@@ -3,8 +3,9 @@
+ import argparse, glob, hashlib, json, os, select, signal, socket, sys, threading, time, uuid
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1"); ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, ROOT + "/src")
+-NAME, KEEP, KEEP_BYTES, TAIL = "inkling-2-mini", 4, 3 << 30, 320            # saved states on disk; agents put the date and folder in the last TAIL tokens of their instructions
++NAME, KEEP, KEEP_BYTES, TAIL = "inkling-2-mini", 8, 6 << 30, 320            # saved states on disk: at most this many, this many bytes and an eighth of the free space; agents put the date and folder in the last TAIL tokens of their instructions
+ EFFORT = {"none": 0.0, "off": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
++FULL = "This model's maximum context length is {} tokens. However, your messages resulted in {} tokens."      # pi and OpenCode know this sentence and shorten the conversation
+ class Bad(Exception): pass                                                   # the request cannot be answered as asked
+ class Gone(Exception): pass                                                  # the client hung up
+ def say(*a): print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+@@ -84,8 +85,8 @@
+ 
+ class Model:
+     def __init__(s, a):
+-        import numpy as np; from chat import Chat; from gpu import GpuEngine, open_engine
+-        s.np = np; s.e = open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only, **({} if a.npu_only else dict(win=4096))); s.c = Chat(s.e, seed=a.seed); s.e.warm(); s.toks = np.zeros(0, np.int32); s.turn = 0; s.room = s.e.PF + 1; s.gpu = isinstance(s.e, GpuEngine); s.dir = ROOT + "/cache/sessions"; s.files = {}
++        import numpy as np; from chat import Chat; from gpu import GpuEngine, open_engine, NoRoom
++        s.np, s.NoRoom = np, NoRoom; s.e = open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only, **({} if a.npu_only else dict(win=4096))); s.c = Chat(s.e, seed=a.seed); s.e.warm(); s.toks = np.zeros(0, np.int32); s.turn = 0; s.gpu = isinstance(s.e, GpuEngine); s.dir = ROOT + "/cache/sessions"; s.files = {}
+         if s.gpu:
+             os.makedirs(s.dir, mode=0o700, exist_ok=True)
+             for f in glob.glob(s.dir + "/*"):
+@@ -95,22 +96,30 @@
+                 except (ValueError, IndexError, AssertionError): os.remove(f)       # another version of the kernels, or cut short
+     def common(s, a, b): n = min(len(a), len(b)); d = s.np.flatnonzero(a[:n] != b[:n]); return int(d[0]) if len(d) else n
+     def saved(s, ids): return max((f for f, t in s.files.items() if len(t) <= len(ids) and s.common(t, ids) == len(t)), key=lambda f: len(s.files[f]), default=None)      # longest saved start of ids
+-    def store(s, p):
++    def tidy(s, ids, more):
++        """room on disk for `more` bytes, the state after `ids`; False if it is too large. A state that `ids` continues goes first (not the instructions, marked -start: every conversation
++        begins with them), then what has not been used for longest"""
++        d = os.statvfs(s.dir); size = {f: os.path.getsize(f) for f in s.files}; most = min(KEEP_BYTES, (d.f_bavail * d.f_frsize + sum(size.values())) // 8)
++        if more > most: return False
++        old = sorted(s.files, key=lambda f: (f.endswith("-start") or len(s.files[f]) > len(ids) or s.common(s.files[f], ids) < len(s.files[f]), os.path.getmtime(f)))
++        while len(old) >= KEEP or sum(size[f] for f in old) + more > most: f = old.pop(0); os.remove(f); s.files.pop(f)
++        return True
++    def store(s, p, start=False):
+         """keep the state after the first p tokens on disk, unless most of it is there already"""
+         ids = s.toks[:p].copy(); old = s.saved(ids)
+-        if not s.gpu or p < 1000 or p - (len(s.files[old]) if old else 0) < 1000 or p not in s.e.marks or s.e.reach(p) != p: return
+-        f = f"{s.dir}/{s.e.tag}-{p}-{hashlib.sha1(ids.tobytes()).hexdigest()[:16]}"; t = time.time()
++        if not s.gpu or p < 1000 or p - (len(s.files[old]) if old else 0) < max(1000, p // 32) or p not in s.e.marks or s.e.reach(p) != p: return
++        f = f"{s.dir}/{s.e.tag}-{p}-{hashlib.sha1(ids.tobytes()).hexdigest()[:16]}" + "-start" * start; t = time.time()
+         try:
++            if not s.tidy(ids, s.e.size(p)): return say(f"the state after {p} tokens is not saved: {s.e.size(p) / 1e9:.1f} GB is too much for this disk")
+             with open(os.open(f + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as h: s.np.array([p], s.np.int64).tofile(h); ids.tofile(h); h.flush(); s.e.save(h, p)
+             os.rename(f + ".part", f)
+         except OSError as x: say(f"could not save the state: {x}"); os.path.exists(f + ".part") and os.remove(f + ".part"); return
+-        s.files[f] = ids; say(f"saved the first {p} tokens ({os.path.getsize(f) / 1e6:.0f} MB, {time.time() - t:.1f}s)"); old = sorted(s.files, key=os.path.getmtime)
+-        while len(old) > KEEP or (len(old) > 1 and sum(map(os.path.getsize, old)) > KEEP_BYTES): g = old.pop(0); os.remove(g); s.files.pop(g)
++        s.files[f] = ids; say(f"saved the first {p} tokens ({os.path.getsize(f) / 1e6:.0f} MB, {time.time() - t:.1f}s)")
+     def park(s, keep=0):
+         if s.turn > keep: s.store(s.turn)
+     def begin(s, ids):
+         """go to the longest start of ids that is in the caches or on disk"""
+-        e, L = s.e, s.common(s.toks, ids[:-1]); live = e.reach(L); f = s.saved(ids[:-1]); s.park(live)
++        e, L = s.e, s.common(s.toks, ids[:-1]); e.fit(len(ids) + 1); live = e.reach(L); f = s.saved(ids[:-1]); s.park(live)
+         if f and f in s.files and len(s.files[f]) > live + 100:
+             try:
+                 with open(f, "rb") as h: h.seek(8 + 4 * len(s.files[f])); e.restore(h, len(s.files[f]))
+@@ -119,15 +128,20 @@
+         e.rewind(live); s.toks = s.toks[:e.n]; return e.n
+     def read(s, ids, stops, alive):
+         """run the tokens that are not in the caches yet; returns the logits after the last one"""
+-        e = s.e; size = e.BATCH; stops = sorted(p for p in stops if p > e.n) + [len(ids)]; y = None
++        e = s.e; size = e.BATCH; stops = sorted(p for p in stops if p > e.n) + [len(ids)]; y = None; told = time.time()
+         while e.n < len(ids):
+-            alive(); p = next(p for p in stops if p > e.n); n = min(size - e.n % size, p - e.n); y = e.forward(ids[e.n:e.n + n].tolist(), e.n + n == len(ids), raw=True); s.toks = ids[:e.n]
++            s.turn = e.n if e.n in e.marks else s.turn; alive(); p = next(p for p in stops if p > e.n); n = min(size - e.n % size, p - e.n); y = e.forward(ids[e.n:e.n + n].tolist(), e.n + n == len(ids), raw=True); s.toks = ids[:e.n]
+             if e.n in stops[:-1] or e.n % 256 == 0: e.mark()      # pieces end at multiples of their size, so that this happens
+-            if e.n == stops[0] and len(stops) > 2: s.store(e.n)                 # the instructions: every conversation starts with them
++            if e.n == stops[0] and len(stops) > 2: s.store(e.n, True)           # the instructions: every conversation starts with them
++            if time.time() - told > 30: say(f"reading: {e.n} of {len(ids)} tokens"); told = time.time()
+         return y
+     def answer(s, ids, head, R, tools, effort, must, temp, top_p, limit, alive):
+         """yields what Reader yields, then ('done', statistics)"""
+-        c, t, np = s.c, R.t, s.np; c.temp, c.top_p = temp, top_p; open_ = [] if effort else [t["message_model"]] if tools else [t["message_model"], t["content_text"]]; full = np.array(ids + open_, np.int32); t0 = time.time(); had = s.begin(full); s.turn = 0
++        c, t, np = s.c, R.t, s.np; c.temp, c.top_p = temp, top_p; open_ = [] if effort else [t["message_model"]] if tools else [t["message_model"], t["content_text"]]; full = np.array(ids + open_, np.int32); t0 = time.time(); room = s.e.most()
++        if len(full) + 12 > room: raise Bad(FULL.format(room, len(full)))
++        try: had = s.begin(full); s.turn = 0
++        except s.NoRoom as x: say(x); raise Bad(FULL.format(s.e.cap, len(full)))
++        limit = min(limit, s.e.PF - len(full) - 11)
+         y = s.read(full, {head - TAIL if head - TAIL > 1000 else len(ids), len(ids)}, alive); s.turn = len(ids); t1 = time.time()
+         if tools and open_: y[t["content_thinking"]] = -1e4                      # no thinking: open an answer or a tool call right away
+         if must: y[t["content_text"]] = -1e4
+@@ -139,7 +153,9 @@
+                     if tok == END: done = True; break
+                     yield from r(tok)
+                 if done or len(out) >= limit: break
+-                alive(); c.left = limit - len(out); new = next(more)
++                alive(); c.left = limit - len(out)
++                try: new = next(more)
++                except s.NoRoom as x: say(x); new = []; break                    # ends like an answer that reached its limit
+         finally: s.toks = np.concatenate([full, np.array(out + new, np.int32)])[:s.e.n]      # also when the client hangs up
+         dt = time.time() - t1; yield "done", dict(prompt=len(full), cached=had, new=len(out), read_s=t1 - t0, write_s=dt, reason="tool_calls" if r.calls and done else "stop" if done else "length")
+ 
+@@ -151,9 +167,12 @@
+         if not isinstance(ms, list) or not ms: raise Bad("messages is missing")
+         if e not in EFFORT: raise Bad(f"unknown reasoning_effort {e!r}")
+         if choice == "none": tools = []
+-        ids, head = s.R(ms, tools, EFFORT[e]); size = (s.a.ctx + 15 & ~15); limit = q.get("max_completion_tokens") or q.get("max_tokens") or 1 << 30; num = lambda k, d: d if q.get(k) is None else float(q[k])
+-        if len(ids) + 64 > size: raise Bad(f"This model's maximum context length is {size} tokens. However, your messages resulted in {len(ids)} tokens.")
++        ids, head = s.R(ms, tools, EFFORT[e]); size = s.size(); limit = q.get("max_completion_tokens") or q.get("max_tokens") or 1 << 30; num = lambda k, d: d if q.get(k) is None else float(q[k])
++        if len(ids) + 64 > size: raise Bad(FULL.format(size, len(ids)) + (" Memory is short at the moment." if size < s.a.ctx else ""))
+         return dict(ids=ids, head=head, R=s.R, tools=bool(tools), effort=EFFORT[e], must=bool(tools) and (choice == "required" or isinstance(choice, dict)), temp=num("temperature", s.a.temp), top_p=num("top_p", s.a.top_p), limit=max(1, min(int(limit), size - len(ids) - 12)))
++    def size(s):
++        """tokens a conversation can have now: --ctx, or less while memory is short. Agents that are told so shorten their conversation"""
++        return (s.a.ctx + 15 & ~15) if not s.model else min(s.model.e.PF + 1, s.model.e.most())
+     def run(s, job, alive):
+         while not s.lock.acquire(timeout=1): alive()
+         try:
+@@ -195,7 +214,7 @@
+         def chunk(d, why=None): send({**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": d, "finish_reason": why}]})
+         def alive():
+             if select.select([s.connection], [], [], 0)[0] and not s.connection.recv(1, socket.MSG_PEEK): raise Gone
+-            if stream and time.time() - beat[0] > 5: s.wfile.write(b": reading\n\n"); s.wfile.flush(); beat[0] = time.time()      # keeps clients from giving up
++            if stream and time.time() - beat[0] > 5: chunk({"content": ""})      # while a long text is read: OpenCode gives up after 15 minutes without a chunk, and comments may not count
+         text, think, calls, st = [], [], [], None
+         try:
+             if stream: s.send_response(200); s.send_header("Content-Type", "text/event-stream"); s.send_header("Cache-Control", "no-cache"); s.send_header("Connection", "close"); s.end_headers(); chunk({"role": "assistant", "content": ""})
+@@ -208,6 +227,9 @@
+             if stream: chunk({}, st["reason"]); send({**base, "object": "chat.completion.chunk", "choices": [], "usage": use}); send(b"[DONE]"); return
+             m = {"role": "assistant", "content": "".join(text) or (None if calls else ""), **({"reasoning_content": "".join(think)} if think else {}), **({"tool_calls": calls} if calls else {})}; s.reply(200, {**base, "object": "chat.completion", "choices": [{"index": 0, "message": m, "finish_reason": st["reason"]}], "usage": use})
+         except (Gone, BrokenPipeError, ConnectionResetError): say("the client hung up")
++        except Bad as x:
++            try: (say(f"refused: {x}"), send({"error": {"message": str(x), "type": "invalid_request_error", "code": "context_length_exceeded"}})) if stream else s.error(400, str(x))
++            except OSError: pass
+         except Exception as x:
+             import traceback; traceback.print_exc(); m = f"{type(x).__name__}: {x}"
+             try: send({"error": {"message": m, "type": "server_error"}}) if stream else s.error(500, m)
+@@ -216,10 +238,10 @@
+ class Server(ThreadingHTTPServer):
+     daemon_threads = True; request_queue_size = 16
+ def main():
+-    p = argparse.ArgumentParser(prog="inkling serve", description=__doc__); p.add_argument("--port", type=int, default=8411); p.add_argument("--ctx", type=int, default=32768, help="context length (17 KB of memory per token)"); p.add_argument("--idle", type=float, default=15, help="minutes without requests before the model leaves memory; 0: never")
++    p = argparse.ArgumentParser(prog="inkling serve", description=__doc__); p.add_argument("--port", type=int, default=8411); p.add_argument("--ctx", type=int, default=131072, help="most tokens a conversation can have, up to 262144; memory is taken as it grows, 17 KB per token"); p.add_argument("--idle", type=float, default=15, help="minutes without requests before the model leaves memory; 0: never")
+     p.add_argument("--effort", choices=EFFORT, help="thinking, when the client does not say (default: low with tools, else none)"); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone: slow, at most 8,192 tokens"); a = p.parse_args()
+     if a.npu_only: a.ctx = min(a.ctx, 8192)
+-    if not 1025 <= a.ctx <= 131072: p.error("--ctx must be between 1025 and 131072")
++    if not 1025 <= a.ctx <= 262144: p.error("--ctx must be between 1025 and 262144")
+     signal.signal(signal.SIGTERM, lambda *_: os._exit(0)); fd = os.environ.pop("INKLING_FD", None)
+     if not fd: os.nice(5)
+     app = Handler.app = App(a); srv = Server(("127.0.0.1", a.port), Handler, bind_and_activate=False)
+--- a/src/chat.py
++++ b/src/chat.py
+@@ -2,8 +2,9 @@
+ import os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+ import argparse, signal, sys, threading, time, numpy as np
+ from tokenizers import Tokenizer
+-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import LIB; from gpu import open_engine
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import LIB, NoRoom; from gpu import open_engine
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++MOST = 262144                                    # context at most on the GPU: 4.4 GB of caches. The model itself goes up to 1,048,576
+ EFFORT = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "max": 0.99}
+ # how often a guess is right given the draft's confidence, and (each engine knows) the cost of checking n tokens relative to running one
+ CALIB = (0, .5, .75, .85, .93, .97, 1.), (.03, .25, .36, .55, .70, .90, .98)
+@@ -91,8 +92,9 @@
+             s.count[n] = s.count.get(n, 0) + 1; s.tries += tried; s.seen.add(new); last = new[-1]; yield new
+     def reply(s, user, max_new=1024):
+         """yields (kind, text) with kind 'thinking' or 'text'; statistics are left in s.stats"""
+-        had = len(s.pending[:1]); ids = s.pending + s.prompt(user); s.fresh = False; s.pending = []; room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
+-        if len(ids) + 8 > room: raise RuntimeError(f"context full ({s.e.n} of {s.e.PF + 1} tokens used): /reset to start over")
++        had = len(s.pending[:1]); ids = s.pending + s.prompt(user); room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
++        if len(ids) + 8 > room: raise RuntimeError(f"context full ({s.e.n} of {s.e.PF + 1} tokens used, this message needs {len(ids)}): /reset to start over")
++        s.e.fit(s.e.n + len(ids) + 8); s.fresh = False; s.pending = []; s.short = None      # nothing has changed yet if there is not enough memory
+         t0 = time.time(); s.seen.add(ids[had:]); first = s.draw(s.dist(s.e.prefill(ids, raw=True))); t1 = time.time(); kind, buf, shown, n, done = "text", [], "", 0, False; limit = min(max_new, room - len(ids) - 1); more = s.steps(first); new = [first]; s.count, s.tries = {}, 0; s.stop = False
+         while True:
+             for tok in new:
+@@ -104,13 +106,16 @@
+                     buf.append(tok); full = s.T.decode(buf)
+                     if not full.endswith("\ufffd"): yield kind, full[len(shown):]; shown = full
+             if done or n >= limit or s.stop: break
+-            s.left = limit - n; new = next(more)
++            s.left = limit - n
++            try: new = next(more)
++            except NoRoom as x: s.short = str(x); break
+         s.pending = [new[-1]] + ([] if done else [s.t["end_message"], END])          # the newest token has not been run yet; an answer cut short is closed for the next question
+         dt = time.time() - t1; s.stats = dict(prompt=len(ids), prefill_s=t1 - t0, new=n, tok_s=n / dt if dt else 0, ctx=s.e.n, done=done)
+ def main():
+     p = argparse.ArgumentParser(description=__doc__); p.add_argument("question", nargs="*"); p.add_argument("--effort", choices=EFFORT, default="none", help="how much the model thinks before answering (default none: answers directly; thinking costs about 0.05 s per token)")
+-    p.add_argument("--system", default=""); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--max", type=int, default=1024, help="most new tokens per answer"); p.add_argument("--ctx", type=int, default=4096, help="context length, up to 8192"); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone (slower)"); p.add_argument("--no-guess", action="store_true", help="one token at a time, without the draft model"); a = p.parse_args()
+-    if not 1025 <= a.ctx <= 8192: p.error("--ctx must be between 1025 and 8192")
++    p.add_argument("--system", default=""); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--max", type=int, default=1024, help="most new tokens per answer"); p.add_argument("--ctx", type=int, help=f"most tokens a conversation can have, up to {MOST} (default 131072); memory is taken as it grows, 17 KB per token. With --npu-only up to 8192 (default 4096)"); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone (slower)"); p.add_argument("--no-guess", action="store_true", help="one token at a time, without the draft model"); a = p.parse_args()
++    most = 8192 if a.npu_only else MOST; a.ctx = a.ctx or (4096 if a.npu_only else 131072)
++    if not 1025 <= a.ctx <= most: p.error(f"--ctx must be between 1025 and {most}")
+     os.nice(5)
+     tty = sys.stdout.isatty(); dim, off = ("\033[2m", "\033[0m") if tty else ("", ""); c = Chat(open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only), a.system, a.effort, a.temp, a.top_p, a.seed, not a.no_guess); signal.signal(signal.SIGINT, lambda *_: setattr(c, "stop", True) if c.busy else (_ for _ in ()).throw(KeyboardInterrupt()))
+     def ask(q):
+@@ -120,7 +125,7 @@
+                 if kind == "text" or tty: print(f"{dim}{x}{off}" if kind == "thinking" else x, end="", flush=True)
+         except RuntimeError as e: print(e, file=sys.stderr); return
+         finally: c.busy = False
+-        st = c.stats; print("" if st["done"] else "\n[stopped]" if c.stop else "\n[stopped at the token limit, raise it with --max]", end="", file=sys.stderr); print(f"[{st['prompt']} prompt tokens in {st['prefill_s']:.1f}s, {st['new']} new at {st['tok_s']:.1f} tok/s, context {st['ctx']}/{a.ctx}]", file=sys.stderr)
++        st = c.stats; print("" if st["done"] else f"\n[stopped: {c.short}]" if c.short else "\n[stopped]" if c.stop else "\n[stopped at the token limit, raise it with --max]", end="", file=sys.stderr); print(f"[{st['prompt']} prompt tokens in {st['prefill_s']:.1f}s, {st['new']} new at {st['tok_s']:.1f} tok/s, context {st['ctx']}/{c.e.PF + 1}]", file=sys.stderr)
+     if a.question: return ask(" ".join(a.question))
+     warm = threading.Thread(target=c.e.warm); warm.start()          # while the first question is being typed
+     while True:

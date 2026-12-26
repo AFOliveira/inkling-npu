@@ -2,8 +2,9 @@
 import os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import argparse, signal, sys, threading, time, numpy as np
 from tokenizers import Tokenizer
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import LIB; from gpu import open_engine
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import LIB, NoRoom; from gpu import open_engine
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MOST = 262144                                    # context at most on the GPU: 4.4 GB of caches. The model itself goes up to 1,048,576
 EFFORT = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "max": 0.99}
 # how often a guess is right given the draft's confidence, and (each engine knows) the cost of checking n tokens relative to running one
 CALIB = (0, .5, .75, .85, .93, .97, 1.), (.03, .25, .36, .55, .70, .90, .98)
@@ -91,8 +92,9 @@ class Chat:
             s.count[n] = s.count.get(n, 0) + 1; s.tries += tried; s.seen.add(new); last = new[-1]; yield new
     def reply(s, user, max_new=1024):
         """yields (kind, text) with kind 'thinking' or 'text'; statistics are left in s.stats"""
-        had = len(s.pending[:1]); ids = s.pending + s.prompt(user); s.fresh = False; s.pending = []; room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
-        if len(ids) + 8 > room: raise RuntimeError(f"context full ({s.e.n} of {s.e.PF + 1} tokens used): /reset to start over")
+        had = len(s.pending[:1]); ids = s.pending + s.prompt(user); room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
+        if len(ids) + 8 > room: raise RuntimeError(f"context full ({s.e.n} of {s.e.PF + 1} tokens used, this message needs {len(ids)}): /reset to start over")
+        s.e.fit(s.e.n + len(ids) + 8); s.fresh = False; s.pending = []; s.short = None      # nothing has changed yet if there is not enough memory
         t0 = time.time(); s.seen.add(ids[had:]); first = s.draw(s.dist(s.e.prefill(ids, raw=True))); t1 = time.time(); kind, buf, shown, n, done = "text", [], "", 0, False; limit = min(max_new, room - len(ids) - 1); more = s.steps(first); new = [first]; s.count, s.tries = {}, 0; s.stop = False
         while True:
             for tok in new:
@@ -104,13 +106,16 @@ class Chat:
                     buf.append(tok); full = s.T.decode(buf)
                     if not full.endswith("\ufffd"): yield kind, full[len(shown):]; shown = full
             if done or n >= limit or s.stop: break
-            s.left = limit - n; new = next(more)
+            s.left = limit - n
+            try: new = next(more)
+            except NoRoom as x: s.short = str(x); break
         s.pending = [new[-1]] + ([] if done else [s.t["end_message"], END])          # the newest token has not been run yet; an answer cut short is closed for the next question
         dt = time.time() - t1; s.stats = dict(prompt=len(ids), prefill_s=t1 - t0, new=n, tok_s=n / dt if dt else 0, ctx=s.e.n, done=done)
 def main():
     p = argparse.ArgumentParser(description=__doc__); p.add_argument("question", nargs="*"); p.add_argument("--effort", choices=EFFORT, default="none", help="how much the model thinks before answering (default none: answers directly; thinking costs about 0.05 s per token)")
-    p.add_argument("--system", default=""); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--max", type=int, default=1024, help="most new tokens per answer"); p.add_argument("--ctx", type=int, default=4096, help="context length, up to 8192"); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone (slower)"); p.add_argument("--no-guess", action="store_true", help="one token at a time, without the draft model"); a = p.parse_args()
-    if not 1025 <= a.ctx <= 8192: p.error("--ctx must be between 1025 and 8192")
+    p.add_argument("--system", default=""); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--max", type=int, default=1024, help="most new tokens per answer"); p.add_argument("--ctx", type=int, help=f"most tokens a conversation can have, up to {MOST} (default 131072); memory is taken as it grows, 17 KB per token. With --npu-only up to 8192 (default 4096)"); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone (slower)"); p.add_argument("--no-guess", action="store_true", help="one token at a time, without the draft model"); a = p.parse_args()
+    most = 8192 if a.npu_only else MOST; a.ctx = a.ctx or (4096 if a.npu_only else 131072)
+    if not 1025 <= a.ctx <= most: p.error(f"--ctx must be between 1025 and {most}")
     os.nice(5)
     tty = sys.stdout.isatty(); dim, off = ("\033[2m", "\033[0m") if tty else ("", ""); c = Chat(open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only), a.system, a.effort, a.temp, a.top_p, a.seed, not a.no_guess); signal.signal(signal.SIGINT, lambda *_: setattr(c, "stop", True) if c.busy else (_ for _ in ()).throw(KeyboardInterrupt()))
     def ask(q):
@@ -120,7 +125,7 @@ def main():
                 if kind == "text" or tty: print(f"{dim}{x}{off}" if kind == "thinking" else x, end="", flush=True)
         except RuntimeError as e: print(e, file=sys.stderr); return
         finally: c.busy = False
-        st = c.stats; print("" if st["done"] else "\n[stopped]" if c.stop else "\n[stopped at the token limit, raise it with --max]", end="", file=sys.stderr); print(f"[{st['prompt']} prompt tokens in {st['prefill_s']:.1f}s, {st['new']} new at {st['tok_s']:.1f} tok/s, context {st['ctx']}/{a.ctx}]", file=sys.stderr)
+        st = c.stats; print("" if st["done"] else f"\n[stopped: {c.short}]" if c.short else "\n[stopped]" if c.stop else "\n[stopped at the token limit, raise it with --max]", end="", file=sys.stderr); print(f"[{st['prompt']} prompt tokens in {st['prefill_s']:.1f}s, {st['new']} new at {st['tok_s']:.1f} tok/s, context {st['ctx']}/{c.e.PF + 1}]", file=sys.stderr)
     if a.question: return ask(" ".join(a.question))
     warm = threading.Thread(target=c.e.warm); warm.start()          # while the first question is being typed
     while True:

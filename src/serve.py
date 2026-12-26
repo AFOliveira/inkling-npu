@@ -3,8 +3,9 @@ The model is loaded by the first request and unloaded again when nobody has aske
 import argparse, glob, hashlib, json, os, select, signal, socket, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1"); ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, ROOT + "/src")
-NAME, KEEP, KEEP_BYTES, TAIL = "inkling-2-mini", 4, 3 << 30, 320            # saved states on disk; agents put the date and folder in the last TAIL tokens of their instructions
+NAME, KEEP, KEEP_BYTES, TAIL = "inkling-2-mini", 8, 6 << 30, 320            # saved states on disk: at most this many, this many bytes and an eighth of the free space; agents put the date and folder in the last TAIL tokens of their instructions
 EFFORT = {"none": 0.0, "off": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
+FULL = "This model's maximum context length is {} tokens. However, your messages resulted in {} tokens."      # pi and OpenCode know this sentence and shorten the conversation
 class Bad(Exception): pass                                                   # the request cannot be answered as asked
 class Gone(Exception): pass                                                  # the client hung up
 def say(*a): print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
@@ -84,8 +85,8 @@ class Reader:
 
 class Model:
     def __init__(s, a):
-        import numpy as np; from chat import Chat; from gpu import GpuEngine, open_engine
-        s.np = np; s.e = open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only, **({} if a.npu_only else dict(win=4096))); s.c = Chat(s.e, seed=a.seed); s.e.warm(); s.toks = np.zeros(0, np.int32); s.turn = 0; s.room = s.e.PF + 1; s.gpu = isinstance(s.e, GpuEngine); s.dir = ROOT + "/cache/sessions"; s.files = {}
+        import numpy as np; from chat import Chat; from gpu import GpuEngine, open_engine, NoRoom
+        s.np, s.NoRoom = np, NoRoom; s.e = open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only, **({} if a.npu_only else dict(win=4096))); s.c = Chat(s.e, seed=a.seed); s.e.warm(); s.toks = np.zeros(0, np.int32); s.turn = 0; s.gpu = isinstance(s.e, GpuEngine); s.dir = ROOT + "/cache/sessions"; s.files = {}
         if s.gpu:
             os.makedirs(s.dir, mode=0o700, exist_ok=True)
             for f in glob.glob(s.dir + "/*"):
@@ -95,40 +96,51 @@ class Model:
                 except (ValueError, IndexError, AssertionError): os.remove(f)       # another version of the kernels, or cut short
     def common(s, a, b): n = min(len(a), len(b)); d = s.np.flatnonzero(a[:n] != b[:n]); return int(d[0]) if len(d) else n
     def saved(s, ids): return max((f for f, t in s.files.items() if len(t) <= len(ids) and s.common(t, ids) == len(t)), key=lambda f: len(s.files[f]), default=None)      # longest saved start of ids
-    def store(s, p):
+    def tidy(s, ids, more):
+        """room on disk for `more` bytes, the state after `ids`; False if it is too large. A state that `ids` continues goes first (not the instructions, marked -start: every conversation
+        begins with them), then what has not been used for longest"""
+        d = os.statvfs(s.dir); size = {f: os.path.getsize(f) for f in s.files}; most = min(KEEP_BYTES, (d.f_bavail * d.f_frsize + sum(size.values())) // 8)
+        if more > most: return False
+        old = sorted(s.files, key=lambda f: (f.endswith("-start") or len(s.files[f]) > len(ids) or s.common(s.files[f], ids) < len(s.files[f]), os.path.getmtime(f)))
+        while len(old) >= KEEP or sum(size[f] for f in old) + more > most: f = old.pop(0); os.remove(f); s.files.pop(f)
+        return True
+    def store(s, p, start=False):
         """keep the state after the first p tokens on disk, unless most of it is there already"""
         ids = s.toks[:p].copy(); old = s.saved(ids)
-        if not s.gpu or p < 1000 or p - (len(s.files[old]) if old else 0) < 1000 or p not in s.e.marks or s.e.reach(p) != p: return
-        f = f"{s.dir}/{s.e.tag}-{p}-{hashlib.sha1(ids.tobytes()).hexdigest()[:16]}"; t = time.time()
+        if not s.gpu or p < 1000 or p - (len(s.files[old]) if old else 0) < max(1000, p // 32) or p not in s.e.marks or s.e.reach(p) != p: return
+        f = f"{s.dir}/{s.e.tag}-{p}-{hashlib.sha1(ids.tobytes()).hexdigest()[:16]}" + "-start" * start; t = time.time()
         try:
+            if not s.tidy(ids, s.e.size(p)): return say(f"the state after {p} tokens is not saved: {s.e.size(p) / 1e9:.1f} GB is too much for this disk")
             with open(os.open(f + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as h: s.np.array([p], s.np.int64).tofile(h); ids.tofile(h); h.flush(); s.e.save(h, p)
             os.rename(f + ".part", f)
         except OSError as x: say(f"could not save the state: {x}"); os.path.exists(f + ".part") and os.remove(f + ".part"); return
-        s.files[f] = ids; say(f"saved the first {p} tokens ({os.path.getsize(f) / 1e6:.0f} MB, {time.time() - t:.1f}s)"); old = sorted(s.files, key=os.path.getmtime)
-        while len(old) > KEEP or (len(old) > 1 and sum(map(os.path.getsize, old)) > KEEP_BYTES): g = old.pop(0); os.remove(g); s.files.pop(g)
+        s.files[f] = ids; say(f"saved the first {p} tokens ({os.path.getsize(f) / 1e6:.0f} MB, {time.time() - t:.1f}s)")
     def park(s, keep=0):
         if s.turn > keep: s.store(s.turn)
     def begin(s, ids):
         """go to the longest start of ids that is in the caches or on disk"""
-        e, L = s.e, s.common(s.toks, ids[:-1]); live = e.reach(L); f = s.saved(ids[:-1]); s.park(live)
+        e, L = s.e, s.common(s.toks, ids[:-1]); e.fit(len(ids) + 1); live = e.reach(L); f = s.saved(ids[:-1]); s.park(live)
         if f and f in s.files and len(s.files[f]) > live + 100:
             try:
-                with open(f, "rb") as h: h.seek(8 + 4 * len(s.files[f])); e.restore(h, len(s.files[f]))
+                with open(f, "rb") as h: h.seek(8 + 4 * len(s.files[f])); e.restore(h, len(s.files[f]), len(ids))
                 os.utime(f); s.toks = s.files[f].copy(); return len(s.toks)
             except OSError as x: say(f"could not load a saved state: {x}"); s.files.pop(f, None); e.reset(); live = 0
         e.rewind(live); s.toks = s.toks[:e.n]; return e.n
     def read(s, ids, stops, alive):
         """run the tokens that are not in the caches yet; returns the logits after the last one"""
-        e = s.e; size = e.BATCH; stops = sorted(p for p in stops if p > e.n) + [len(ids)]; y = None
+        e = s.e; size = e.BATCH; stops = sorted(p for p in stops if p > e.n) + [len(ids)]; y = None; told = time.time()
         while e.n < len(ids):
-            alive(); p = next(p for p in stops if p > e.n); n = min(size - e.n % size, p - e.n); y = e.forward(ids[e.n:e.n + n].tolist(), e.n + n == len(ids), raw=True); s.toks = ids[:e.n]
+            s.turn = e.n if e.n in e.marks else s.turn; alive(); p = next(p for p in stops if p > e.n); n = min(size - e.n % size, p - e.n); y = e.forward(ids[e.n:e.n + n].tolist(), e.n + n == len(ids), raw=True); s.toks = ids[:e.n]
             if e.n in stops[:-1] or e.n % 256 == 0: e.mark()      # pieces end at multiples of their size, so that this happens
-            if e.n == stops[0] and len(stops) > 2: s.store(e.n)                 # the instructions: every conversation starts with them
+            if e.n == stops[0] and len(stops) > 2: s.store(e.n, True)           # the instructions: every conversation starts with them
+            if time.time() - told > 30: say(f"reading: {e.n} of {len(ids)} tokens"); told = time.time()
         return y
     def answer(s, ids, head, R, tools, effort, must, temp, top_p, limit, alive):
         """yields what Reader yields, then ('done', statistics)"""
-        c, t, np = s.c, R.t, s.np; c.temp, c.top_p = temp, top_p; open_ = [] if effort else [t["message_model"]] if tools else [t["message_model"], t["content_text"]]; full = np.array(ids + open_, np.int32); t0 = time.time(); had = s.begin(full); s.turn = 0
-        y = s.read(full, {head - TAIL if head - TAIL > 1000 else len(ids), len(ids)}, alive); s.turn = len(ids); t1 = time.time()
+        c, t, np = s.c, R.t, s.np; c.temp, c.top_p = temp, top_p; open_ = [] if effort else [t["message_model"]] if tools else [t["message_model"], t["content_text"]]; full = np.array(ids + open_, np.int32); t0 = time.time(); room = s.e.most()
+        if len(full) + 12 > room: raise Bad(FULL.format(room, len(full)))
+        try: had = s.begin(full); s.turn = 0; limit = min(limit, s.e.PF - len(full) - 11); y = s.read(full, {head - TAIL if head - TAIL > 1000 else len(ids), len(ids)}, alive); s.turn = len(ids); t1 = time.time()
+        except s.NoRoom as x: say(x); raise Bad(FULL.format(s.e.cap, len(full)))
         if tools and open_: y[t["content_thinking"]] = -1e4                      # no thinking: open an answer or a tool call right away
         if must: y[t["content_text"]] = -1e4
         r = Reader(R, None if effort else "name" if tools else "text", open_); tok = c.draw(c.dist(y)); new, out, done = [tok], [], False; c.count, c.tries, c.stop = {}, 0, False; c.seen = type(c.seen)(); c.seen.add(full.tolist()); more = c.steps(tok); END = t["content_model_end_sampling"]
@@ -139,7 +151,9 @@ class Model:
                     if tok == END: done = True; break
                     yield from r(tok)
                 if done or len(out) >= limit: break
-                alive(); c.left = limit - len(out); new = next(more)
+                alive(); c.left = limit - len(out)
+                try: new = next(more)
+                except s.NoRoom as x: say(x); new = []; break                    # ends like an answer that reached its limit
         finally: s.toks = np.concatenate([full, np.array(out + new, np.int32)])[:s.e.n]      # also when the client hangs up
         dt = time.time() - t1; yield "done", dict(prompt=len(full), cached=had, new=len(out), read_s=t1 - t0, write_s=dt, reason="tool_calls" if r.calls and done else "stop" if done else "length")
 
@@ -151,9 +165,12 @@ class App:
         if not isinstance(ms, list) or not ms: raise Bad("messages is missing")
         if e not in EFFORT: raise Bad(f"unknown reasoning_effort {e!r}")
         if choice == "none": tools = []
-        ids, head = s.R(ms, tools, EFFORT[e]); size = (s.a.ctx + 15 & ~15); limit = q.get("max_completion_tokens") or q.get("max_tokens") or 1 << 30; num = lambda k, d: d if q.get(k) is None else float(q[k])
-        if len(ids) + 64 > size: raise Bad(f"This model's maximum context length is {size} tokens. However, your messages resulted in {len(ids)} tokens.")
+        ids, head = s.R(ms, tools, EFFORT[e]); size = s.size(); limit = q.get("max_completion_tokens") or q.get("max_tokens") or 1 << 30; num = lambda k, d: d if q.get(k) is None else float(q[k])
+        if len(ids) + 64 > size: raise Bad(FULL.format(size, len(ids)) + (" Memory is short at the moment." if size < s.a.ctx else ""))
         return dict(ids=ids, head=head, R=s.R, tools=bool(tools), effort=EFFORT[e], must=bool(tools) and (choice == "required" or isinstance(choice, dict)), temp=num("temperature", s.a.temp), top_p=num("top_p", s.a.top_p), limit=max(1, min(int(limit), size - len(ids) - 12)))
+    def size(s):
+        """tokens a conversation can have now: --ctx, or less while memory is short. Agents that are told so shorten their conversation"""
+        return (s.a.ctx + 15 & ~15) if not s.model else min(s.model.e.PF + 1, s.model.e.most())
     def run(s, job, alive):
         while not s.lock.acquire(timeout=1): alive()
         try:
@@ -195,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
         def chunk(d, why=None): send({**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": d, "finish_reason": why}]})
         def alive():
             if select.select([s.connection], [], [], 0)[0] and not s.connection.recv(1, socket.MSG_PEEK): raise Gone
-            if stream and time.time() - beat[0] > 5: s.wfile.write(b": reading\n\n"); s.wfile.flush(); beat[0] = time.time()      # keeps clients from giving up
+            if stream and time.time() - beat[0] > 5: chunk({"content": ""})      # while a long text is read: OpenCode gives up after 15 minutes without a chunk, and comments may not count
         text, think, calls, st = [], [], [], None
         try:
             if stream: s.send_response(200); s.send_header("Content-Type", "text/event-stream"); s.send_header("Cache-Control", "no-cache"); s.send_header("Connection", "close"); s.end_headers(); chunk({"role": "assistant", "content": ""})
@@ -208,6 +225,9 @@ class Handler(BaseHTTPRequestHandler):
             if stream: chunk({}, st["reason"]); send({**base, "object": "chat.completion.chunk", "choices": [], "usage": use}); send(b"[DONE]"); return
             m = {"role": "assistant", "content": "".join(text) or (None if calls else ""), **({"reasoning_content": "".join(think)} if think else {}), **({"tool_calls": calls} if calls else {})}; s.reply(200, {**base, "object": "chat.completion", "choices": [{"index": 0, "message": m, "finish_reason": st["reason"]}], "usage": use})
         except (Gone, BrokenPipeError, ConnectionResetError): say("the client hung up")
+        except Bad as x:
+            try: (say(f"refused: {x}"), send({"error": {"message": str(x), "type": "invalid_request_error", "code": "context_length_exceeded"}})) if stream else s.error(400, str(x))
+            except OSError: pass
         except Exception as x:
             import traceback; traceback.print_exc(); m = f"{type(x).__name__}: {x}"
             try: send({"error": {"message": m, "type": "server_error"}}) if stream else s.error(500, m)
@@ -216,10 +236,10 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True; request_queue_size = 16
 def main():
-    p = argparse.ArgumentParser(prog="inkling serve", description=__doc__); p.add_argument("--port", type=int, default=8411); p.add_argument("--ctx", type=int, default=32768, help="context length (17 KB of memory per token)"); p.add_argument("--idle", type=float, default=15, help="minutes without requests before the model leaves memory; 0: never")
+    p = argparse.ArgumentParser(prog="inkling serve", description=__doc__); p.add_argument("--port", type=int, default=8411); p.add_argument("--ctx", type=int, default=131072, help="most tokens a conversation can have, up to 262144; memory is taken as it grows, 17 KB per token"); p.add_argument("--idle", type=float, default=15, help="minutes without requests before the model leaves memory; 0: never")
     p.add_argument("--effort", choices=EFFORT, help="thinking, when the client does not say (default: low with tools, else none)"); p.add_argument("--temp", type=float, default=0.7); p.add_argument("--top-p", type=float, default=0.95); p.add_argument("--seed", type=int); p.add_argument("--npu-only", action="store_true", help="leave the GPU alone: slow, at most 8,192 tokens"); a = p.parse_args()
     if a.npu_only: a.ctx = min(a.ctx, 8192)
-    if not 1025 <= a.ctx <= 131072: p.error("--ctx must be between 1025 and 131072")
+    if not 1025 <= a.ctx <= 262144: p.error("--ctx must be between 1025 and 262144")
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0)); fd = os.environ.pop("INKLING_FD", None)
     if not fd: os.nice(5)
     app = Handler.app = App(a); srv = Server(("127.0.0.1", a.port), Handler, bind_and_activate=False)

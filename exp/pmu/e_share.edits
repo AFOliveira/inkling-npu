@@ -1,0 +1,15 @@
+import sys
+opts("-DF16=" + name[-1])
+cl("#define PIECE 4608", "#define PIECE 4608\n#define PU (I / 2 * (16 - F16) / 16)\n#define PD (H / 8 * (16 - F16) / 16)\nvoid __builtin_IB_lsc_store_global_uint(__global uint *p, int o, uint v, int c);\n#define SAY(v) { if (!get_sub_group_local_id()) __builtin_IB_lsc_store_global_uint(FL, 0, v, 1); }")
+cl("NEXT(1, I / 2, 0)", "NEXT(1, PU, 0)", 2)
+cl("NEXT(2, H / 8, 2654208)", "NEXT(2, PD, 2654208)", 2)
+cl("int r = c % (I / 2) * 2, k = 0", "int r = c % PU * 2, k = 0"); cl("int r = c % (H / 8) * 8, k = 0", "int r = c % PD * 8, k = 0")
+cl("END1(4 * I) PIECE1(I / 2, 0) UP1", "END1(8 * PU) PIECE1(PU, 0) UP1"); cl("END1(H) PIECE1(H / 8, 2654208) DOWN1", "END1(8 * PD) PIECE1(PD, 2654208) DOWN1")
+for k in ("up1", "up"):
+    a = "SG kernel void " + k + "(global const uchar *EW, global const half *ES, global const char *XE, global half *ZE, global int *P) {"; cl(a, a.replace("*P) {", "*P, global uint *FL) { if (!get_group_id(0)) SAY(1)"))
+cl("SG kernel void merge(", "void __builtin_IB_lsc_store_global_uint(__global uint *p, int o, uint v, int c);\nSG kernel void merge(")
+cl("global float *HN, global const int *U, int out, local float *S) {", "global float *HN, global const int *U, int out, local float *S, global uint *FL) { if (!get_group_id(1) && !get_sub_group_id()) SAY(0)")
+py("s.first = s.L.g_count(); s.vis = []", "s.FLAG = s.buf((1024,), np.uint32); s.first = s.L.g_count(); s.vis = []")
+py('add("up1", (EV, ES, XE, ZE, P)', 'add("up1", (EV, ES, XE, ZE, P, a_(s.FLAG))')
+py('add(up, (W, ES, XE, ZE, P)', 'add(up, (W, ES, XE, ZE, P, *([a_(s.FLAG)] if up == "up" else []))')
+py("U, i(v + 1), loc(18 * 16))", "U, i(v + 1), loc(18 * 16), a_(s.FLAG))")

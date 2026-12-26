@@ -1,0 +1,3 @@
+# the same failure without a power cut: a state saved while draft.npz was missing (the engine runs without it), used after convert_draft.py has made it. REV=folder of the version
+exec(open("/home/afonso/inkling-npu/exp/pmu/r_s3.py").read()); import io; sys.stderr = io.StringIO(); I = sys_(words(7000, 77)); app, port = server(); post(port, I + user(words(3000, 5))); print(f"{VERSION}: saved without the draft model:", disk(app.model)); Stub.draft_ = True; app.model = None
+for k in (1, 2, 3): code, text, err, use = post(port, I + user(f"New conversation {k}.")); print(f"   with the draft model, request {k}: " + (f"error {err['message'][:80]!r}" if err else f"answered, {use['prompt_tokens_details']['cached_tokens']} of {use['prompt_tokens']} known"))
