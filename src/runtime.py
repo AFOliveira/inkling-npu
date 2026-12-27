@@ -1,5 +1,5 @@
 """Inkling 2 Mini on the Intel NPU. One copy of the weights lives in NPU-visible memory; graphs take them as inputs."""
-import os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")               # NumPy's own threads spin and slow the helper threads down; must precede NumPy
+import fcntl, os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")               # NumPy's own threads spin and slow the helper threads down; must precede NumPy
 import ctypes, json, sys, time, numpy as np, openvino as ov
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import graphs as G
 os.environ.setdefault("GOMP_SPINCOUNT", "20000")                             # helper threads go to sleep soon after each short burst
@@ -19,14 +19,27 @@ LIB.int4_pack.argtypes = [PTR, PTR, PTR, L, L, ctypes.c_int, PTR]
 LIB.likely.argtypes, LIB.draft_likely.argtypes = [PTR, L, PTR, L, ctypes.c_int, ctypes.c_int, PTR, PTR], [PTR] * 7 + [ctypes.c_int, ctypes.c_int, PTR, PTR]
 LAYERS = list(range(18)) + list(range(6, 18)) * 2 + list(range(18, 24))      # physical layer of each of the 48 visits
 TAPS = {5: 0, 23: 1, 41: 2}                                                  # visits whose input states the draft model reads; its 4th input is the final norm output
+class NoMemory(MemoryError): pass                                             # the model itself does not fit
+NEED = 15 << 30                                                              # free memory an engine starts with: it takes 14 GB
+def available():
+    """bytes that programs can still get without swapping"""
+    return next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemAvailable")) * 1024
+def claim(path):
+    """Two engines at once use up the memory of a 32 GB laptop, and the system then closes other programs. So they load one after the other, and only if there is room. Returns the lock, to be closed after loading"""
+    f = open(path + "/lock", "w"); fcntl.lockf(f, fcntl.LOCK_EX); end = time.time() + 5
+    while available() < NEED:                                                # an engine that has just ended may still be giving its memory back
+        if time.time() > end: f.close(); raise NoMemory(f"the model needs {NEED >> 30} GB of free memory and there are {available() / 2**30:.1f} GB. Is another inkling running? Otherwise close something large")
+        time.sleep(.2)
+    return f
 class NoRoom(RuntimeError): pass                                             # not enough memory for a longer conversation; what is there stays usable
 class Engine:
     BATCH, T1, COST, DRAFT, WIDE = 128, .2, (1, 1.42, 1.62, 1.8, 2., 2.15, 2.3, 2.46), .17, {}              # time for a batch of n tokens, and for a draft, relative to one token (measured)
+    marks = ()                                                               # positions rewind() can go back to: none here
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True):
-        t0 = time.time(); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
+        t0 = time.time(); lock = claim(path); s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
         s.P0, s.PS, s.PF = 511, 1023, ctx_len - 1; s.n = 0; s.time = dict(attn=0., experts=0., host=0., head=0., steps=0); s.pool = ThreadPoolExecutor(4); s.level = 0; s.trace = s.draft = None; s.ex, s.gw = np.zeros(128, np.int32), np.zeros((128, 8), np.float32)
         s.load(path); t1 = time.time(); s.build(); s.reset()
-        s.draft = Draft(s, path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None
+        s.draft = Draft(s, path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None; lock.close()
         if verbose: print(f"weights {t1-t0:.1f}s, graphs+buffers {time.time()-t1:.1f}s", file=sys.stderr)
     def alloc(s, shape, t=ov.Type.f16): return s.ctx.create_host_tensor(t, ov.Shape(list(shape)))
     def read(s, f, off, n, dst):

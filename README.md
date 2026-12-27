@@ -6,7 +6,7 @@ ahead both run on the iGPU through own OpenCL kernels; the CPU only samples. The
 
     ./inkling "question"          one answer
     ./inkling                     chat (/reset, /quit); follow-ups only process the new message
-    ./inkling --help              --effort, --system, --temp, --max, --ctx (up to 8192), --no-guess, --npu-only
+    ./inkling --help              --effort, --system, --temp, --max, --ctx (up to 262144, default 131072), --no-guess, --npu-only
     ./inkling serve               OpenAI-style API on http://127.0.0.1:8411/v1, for pi and OpenCode
 
 ## Results
@@ -28,7 +28,7 @@ runs each, mean (`exp/pmu/e2e.py`, `m33_copy.py`, `m44_read.py`).
 | | Now | Before |
 |---|---|---|
 | One token at a time, no guessing | 23-24 tok/s | 15-16 |
-| RAM | 14.0 GiB at --ctx 4096 | 14.1 GiB at --ctx 4096 |
+| RAM | 14.0 GiB, and 17 KB per token above 4,096 | 14.1 GiB at --ctx 4096 |
 | Start-up | about 6 s | about 8 s |
 
 - **Accuracy against the version before**, 11,120 tokens of unseen text: loss 1.0402 -> 1.0441, a rise of 0.0039 ±0.0016, about 0.4%. Small, but
@@ -40,6 +40,7 @@ runs each, mean (`exp/pmu/e2e.py`, `m33_copy.py`, `m44_read.py`).
 - **Desktop:** 2,160 frames of 2560x1600 drawn at 60 per second while the model works: none late. Worst 6.3 ms while writing, 13.2 ms while reading a prompt (`exp/g14_frames.c`).
   Games and other heavy GPU programs were not tested.
 - **Guessing** pays on code and maths, less in chat, and hardly in Portuguese, because the draft model rarely guesses it right; there it is tried less and less often.
+- **Known fault (2026-12-27, being looked into):** a text of 5,300 tokens read in random batches of 1 to 64 tokens gives other logits than read in batches of 256 (`src/check_rewind.py 6500`). Up to 2,048 tokens no difference was found.
 - **Exactness:** the logits are identical to the bit however tokens are grouped into batches, also with wrong guesses in between (`src/check_exact.py`; beyond 8,192 tokens `src/check_far.py`). Guessing cannot change a greedy answer.
 - **Finding facts in long texts:** weak without thinking. Of three facts hidden in 2,000 to 16,000 tokens it found 2, 2, 1 and 1; with `--effort low` 3, 2 and 2 (2,000 to 8,000).
   Those last two misses were cut off after 400 tokens, while it was still debating whether the fact it had seen was a distractor. The version before answers all nine questions up to 8,000 tokens the same way (`exp/pmu/m47_recall.py`). In one short case the
@@ -50,9 +51,11 @@ runs each, mean (`exp/pmu/e2e.py`, `m33_copy.py`, `m44_read.py`).
     pi --model inkling-2-mini               provider entry in ~/.pi/agent/models.json
     opencode -m inkling/inkling-2-mini      provider entry in ~/.config/opencode/opencode.jsonc
 
-- The model loads with the first request (about 8 s) and leaves memory after 15 minutes without one (`--idle`). Context 32,768 tokens (`--ctx`, about 17 KB of memory per token).
+- The model loads with the first request (about 8 s) and leaves memory after 15 minutes without one (`--idle`). Context up to 131,072 tokens (`--ctx`, at most 262,144; the model itself goes up to 1,048,576).
+- **Memory grows with the conversation**, about 17 KB per token (2.2 GB at 131,072), and 3 GB are always left to other programs. If there is not enough, the client gets the usual "maximum context length" error,
+  which makes pi and OpenCode shorten the conversation; what is already there stays usable. While a long text is read, an empty piece of text goes out every 5 s, so that clients do not give up. If one does, what was read is kept.
 - Agents send long instructions: pi about 7,000 tokens here (most of it the list of skills), OpenCode about 12,000. The first time they take about 30 and 55 s to read (80 and 150 s before 2026-12-24). After that they
-  come from `cache/sessions` (0.15-0.35 GB each, at most 4 files or 3 GB), also after a restart, and a turn only reads what is new. The last 320 tokens of the instructions are always
+  come from `cache/sessions` (0.15-0.35 GB each, 1.8 GB for 100,000 tokens; at most 8 files, 6 GB and an eighth of the free disk space), also after a restart, and a turn only reads what is new. The last 320 tokens of the instructions are always
   read again, because agents put the date and the folder there.
 - Thinking: what the client asks for, else `low` with tools and none without. With tools and no thinking the model once kept trying things out and had not applied its fix after 18 tool calls.
 - Tried on small jobs in both (find and fix a bug, add a function): solved in 3-6 model turns at 27-56 tok/s. Once it began by searching the whole disk for the file and ran into the
@@ -65,6 +68,8 @@ runs each, mean (`exp/pmu/e2e.py`, `m33_copy.py`, `m44_read.py`).
 - The GPU can address all weights at once, so it also picks the experts itself. A whole batch is queued in one go and nothing returns to the CPU between layers.
 - **Weights:** experts and attention matrices INT4 with a scale per row (experts) or per 48 columns, the output layer INT4 as well. Inputs are 8 bits, and rows are multiplied with the
   4-way integer dot product. Sums of integers do not depend on their order, which keeps results identical however tokens are batched.
+- **The caches of the global layers grow** from 4,096 tokens by at least an eighth at a time, one layer visit after the other: new memory, copy, and the recorded commands get the new address and size (`fit`, `move`, `g_setarg`).
+  Results stay the same to the bit. The driver hands freed memory out again as it is, so new caches are zeroed.
 - **Two programs from one source:** the normal one (1,024 threads, 128 registers) and one for more than 8 tokens and for attention (`-DBIG`: 512 threads, 256 registers).
 - Threads take pieces of the chosen experts from a shared counter, so uneven batches balance themselves. Every expert is read from memory once per batch of up to 8 tokens per expert.
 - **Attention:** up to 39 tokens, 16 threads per head each take every 16th block. From 40 on, four threads score four tokens together and share the reads.

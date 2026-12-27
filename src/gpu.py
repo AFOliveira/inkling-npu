@@ -1,13 +1,10 @@
 """The whole model on the laptop's Arc iGPU, the draft model included (draft="npu" puts that one on the NPU). Same interface as runtime.Engine."""
 import runtime as R, ctypes, glob, json, os, sys, time, numpy as np, openvino as ov, graphs as G
-from runtime import H, NV, LAYERS, TAPS, Draft, NoRoom, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
+from runtime import H, NV, LAYERS, TAPS, Draft, NoRoom, available, claim, ptr, f16; from concurrent.futures import ThreadPoolExecutor; from types import SimpleNamespace
 HERE = os.path.dirname(os.path.abspath(__file__)); DRV = os.path.join(os.path.dirname(HERE), "driver"); MT, RR, WIN, MOST = 256, 512, 1280, 32; ESZ = 3981312; RING = 4 * (1024 + H)       # tokens per batch at most, ring of convolution inputs, ring of the sliding-window caches
 AO, AZ, WZ = 2144 * 4992, 2144 * 4992 + 576 * 6656, 50015 * 4992      # INT4 with a scale per 48 columns: a layer's rows for query, gate, distance, key, value, then its output rows from AO on; the output layer
 START, RESERVE, KVB = 4096, 3 << 30, 2112      # the global layers' caches start with room for this many tokens and grow; memory always left to other programs; bytes per 16 positions of a head's keys or values
 class Cap(int): pass                                                         # a cache's size as a kernel argument that grow() changes later; v: the layer visit
-def available():
-    """bytes that programs can still get without swapping"""
-    return next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemAvailable")) * 1024
 def library():
     """Intel's OpenCL driver from driver/ (unpacked, not installed), else whatever the system has"""
     os.environ.update(NEOReadDebugKeys="1", ExperimentalEnableDeviceAllocationCache="0")      # else the driver keeps freed blocks for 10 s, and hands large ones out again as small ones: fit() would count memory that is not there
@@ -52,11 +49,11 @@ class GpuEngine(R.Engine):
     def __init__(s, path, ctx_len=4096, verbose=True, draft=True, opts="", win=WIN, grab=False):
         """ctx_len: the most tokens a conversation can have; memory for them is taken as it grows (17 KB per token).
         win: positions the sliding-window caches keep. The model looks back 1,024; the rest is how far rewind() can go back"""
-        t0 = time.time(); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.grab = grab; s.prof = 0; s.pool = ThreadPoolExecutor(1)
+        t0 = time.time(); lock = claim(path); s.L = library(); s.PF = (ctx_len + 15 & ~15) - 1; s.win = win + 15 & ~15; s.n = s.hi = s.base = 0; s.marks = {}; s.tag = None; s.time = dict(gpu=0., host=0., head=0., steps=0); s.trace = s.draft = None; s.grab = grab; s.prof = 0; s.pool = ThreadPoolExecutor(1)
         o = f"-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros -DMT={MT} -DRR={RR} -DFLOOR=8192 -DNVR={NV + 2} {opts}"; src = open(HERE + "/gpu.cl").read(); import hashlib; s.tag = tag = hashlib.sha1((o + src).encode()).hexdigest()[:12]
         s.src, s.o, s.blob, s.main = src, o, f"{path}/blobs/gpu_{tag}", 0; s.ok(s.L.g_init(src.encode(), o.encode(), (s.blob + ".bin").encode()))
         if draft == "npu": s.core = ov.Core(); s.core.set_property({"CACHE_DIR": os.path.join(path, "blobs")}); s.ctx = s.core.get_default_context("NPU")
-        s.draft_table = np.load(path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None; s.load(path); t1 = time.time(); s.build(); s.reset(); kind = {"gpu": GpuDraft, "npu": Draft}.get(draft, GpuDraft); s.draft = kind(s, path + "/draft.npz") if s.draft_table else None; s.finals()
+        s.draft_table = np.load(path + "/draft.npz") if draft and os.path.exists(path + "/draft.npz") else None; s.load(path); t1 = time.time(); s.build(); s.reset(); kind = {"gpu": GpuDraft, "npu": Draft}.get(draft, GpuDraft); s.draft = kind(s, path + "/draft.npz") if s.draft_table else None; s.finals(); lock.close()
         if verbose: print(f"weights {t1-t0:.1f}s, graphs+buffers {time.time()-t1:.1f}s", file=sys.stderr)
     def ok(s, r):
         if r < 0: raise RuntimeError(s.L.g_msg().decode()[:3000])

@@ -2,7 +2,7 @@
 import os; os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import argparse, signal, sys, threading, time, numpy as np
 from tokenizers import Tokenizer
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import LIB, NoRoom; from gpu import open_engine
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from runtime import LIB, NoMemory, NoRoom; from gpu import open_engine
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOST = 262144                                    # context at most on the GPU: 4.4 GB of caches. The model itself goes up to 1,048,576
 EFFORT = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "max": 0.99}
@@ -92,10 +92,16 @@ class Chat:
             s.count[n] = s.count.get(n, 0) + 1; s.tries += tried; s.seen.add(new); last = new[-1]; yield new
     def reply(s, user, max_new=1024):
         """yields (kind, text) with kind 'thinking' or 'text'; statistics are left in s.stats"""
-        had = len(s.pending[:1]); ids = s.pending + s.prompt(user); room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
+        had = len(s.pending[:1]); before = s.pending; ids = before + s.prompt(user); room = s.e.PF + 1 - s.e.n; END = s.t["content_model_end_sampling"]
         if len(ids) + 8 > room: raise RuntimeError(f"context full ({s.e.n} of {s.e.PF + 1} tokens used, this message needs {len(ids)}): /reset to start over")
-        s.e.fit(s.e.n + len(ids) + 8); s.fresh = False; s.pending = []; s.short = None      # nothing has changed yet if there is not enough memory
-        t0 = time.time(); s.seen.add(ids[had:]); first = s.draw(s.dist(s.e.prefill(ids, raw=True))); t1 = time.time(); kind, buf, shown, n, done = "text", [], "", 0, False; limit = min(max_new, room - len(ids) - 1); more = s.steps(first); new = [first]; s.count, s.tries = {}, 0; s.stop = False
+        s.e.fit(s.e.n + len(ids) + 8); s.pending = []; s.short = None; s.stop = False      # nothing has changed yet if there is not enough memory
+        t0 = time.time(); e = s.e; start = e.n; k = 0
+        while len(ids) - k > e.BATCH + 8 and not s.stop: e.forward(ids[k:k + e.BATCH], False); k += e.BATCH
+        if s.stop:                                                           # stopped while reading: as if nothing had been asked, or, if the caches cannot go back that far, the message ends here
+            if e.reach(start) == start: e.rewind(start); s.pending = before
+            else: s.seen.add(ids[had:k]); s.fresh = False; s.pending = [s.t["end_message"]]
+            s.stats = dict(prompt=k, prefill_s=time.time() - t0, new=0, tok_s=0, ctx=e.n, done=False); return
+        s.fresh = False; s.seen.add(ids[had:]); first = s.draw(s.dist(e.prefill(ids[k:], raw=True))); t1 = time.time(); kind, buf, shown, n, done = "text", [], "", 0, False; limit = min(max_new, room - len(ids) - 1); more = s.steps(first); new = [first]; s.count, s.tries = {}, 0
         while True:
             for tok in new:
                 n += 1
@@ -117,7 +123,9 @@ def main():
     most = 8192 if a.npu_only else MOST; a.ctx = a.ctx or (4096 if a.npu_only else 131072)
     if not 1025 <= a.ctx <= most: p.error(f"--ctx must be between 1025 and {most}")
     os.nice(5)
-    tty = sys.stdout.isatty(); dim, off = ("\033[2m", "\033[0m") if tty else ("", ""); c = Chat(open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only), a.system, a.effort, a.temp, a.top_p, a.seed, not a.no_guess); signal.signal(signal.SIGINT, lambda *_: setattr(c, "stop", True) if c.busy else (_ for _ in ()).throw(KeyboardInterrupt()))
+    try: engine = open_engine(ROOT + "/models/i4cw", a.ctx, not a.npu_only)
+    except NoMemory as x: sys.exit(str(x))
+    tty = sys.stdout.isatty(); dim, off = ("\033[2m", "\033[0m") if tty else ("", ""); c = Chat(engine, a.system, a.effort, a.temp, a.top_p, a.seed, not a.no_guess); signal.signal(signal.SIGINT, lambda *_: setattr(c, "stop", True) if c.busy else (_ for _ in ()).throw(KeyboardInterrupt()))
     def ask(q):
         c.busy = True
         try:

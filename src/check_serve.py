@@ -2,7 +2,7 @@
 import sys, os, types; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import serve, tempfile, shutil
 a = types.SimpleNamespace(ctx=8192, npu_only=False, seed=0); R = serve.Render(); M = serve.Model(a); M.dir = tempfile.mkdtemp(dir="cache"); M.files = {}; alive = lambda: None; bad = 0
 doc = open("README.md").read()[:4600]; T = [{"type": "function", "function": {"name": "bash", "description": "Run a command", "parameters": {"type": "object", "required": ["command"], "properties": {"command": {"type": "string"}}}}}]
-def ask(ms, tools=(), effort=.2, limit=60, stop=None):
+def ask(ms, tools=(), effort=.2, limit=200, stop=None):
     ids, head = R(ms, tools, effort); g = M.answer(ids, head, R, bool(tools), effort, False, 0, 1, limit, alive); text = think = ""; calls = []; st = None
     for i, (k, x) in enumerate(g):
         if stop and i == stop: g.close(); break
